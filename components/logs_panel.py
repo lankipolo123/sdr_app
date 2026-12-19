@@ -27,6 +27,7 @@ class LogsPanel(Card):
         clear_btn.setStyleSheet(_header_btn_style())
         clear_btn.clicked.connect(self.clear)
         self.header_layout.addWidget(clear_btn)
+        self._first_own_button = clear_btn
 
         view_full_btn = QPushButton("View Full")
         view_full_btn.setCursor(Qt.PointingHandCursor)
@@ -41,6 +42,20 @@ class LogsPanel(Card):
         self.list.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.body_layout.addWidget(self.list)
+
+    def add_header_button(self, text: str, slot, tooltip: str = "") -> QPushButton:
+        """Extra header button, placed before this panel's own
+        Clear/View Full."""
+        btn = QPushButton(text)
+        btn.setCursor(Qt.PointingHandCursor)
+        btn.setStyleSheet(_header_btn_style())
+        btn.setToolTip(tooltip)
+        btn.clicked.connect(slot)
+        self.header_layout.insertWidget(self.header_layout.indexOf(self._first_own_button), btn)
+        return btn
+
+    def all_lines(self) -> list[str]:
+        return [self.list.item(i).text() for i in range(self.list.count())]
 
     def append_line(self, line: str):
         self.list.addItem(line)

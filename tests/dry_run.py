@@ -1051,6 +1051,80 @@ def main():
     window_tx.close()
     pump(50)
 
+    print("\n=== Uptime History: last 5 ON sessions per channel (ECM) ===")
+    import state.channel_state as cs
+    import time as _real_time
+    from components.uptime_history_dialog import UptimeHistoryDialog, EMPTY_RECORD
+
+    class _FakeClock:
+        now = 1000.0
+
+        @staticmethod
+        def monotonic():
+            return _FakeClock.now
+
+        @staticmethod
+        def strftime(fmt):
+            return "12/19/2026"
+
+    cs.time = _FakeClock
+    hist_sdr = FakeSDR(present=True, send_return_code=1)
+    install_fake_dll(hist_sdr)
+    hist_work_dir = tempfile.mkdtemp(prefix="sdr_dry_run_hist_")
+    controller_hist = make_app_controller(hist_work_dir)
+    window_hist = MainWindow(controller_hist)
+    window_hist.show()
+    hst = controller_hist.channels.states
+    check("Logs panel has an Uptime History button", window_hist.uptime_history_btn.text() == "Uptime History")
+
+    def run_session(address, seconds):
+        window_hist._cards[address].toggle.click()
+        wait_idle(controller_hist)
+        _FakeClock.now += seconds
+        window_hist._cards[address].toggle.click()
+        wait_idle(controller_hist)
+
+    run_session(0, 3725)
+    check("one OFF -> one record (length, date)", hst[0].data.session_history == [(3725, "12/19/2026")])
+    total_before = hst[0].current_uptime_seconds()
+    run_session(0, 0.4)
+    check("sub-second blips aren't recorded", len(hst[0].data.session_history) == 1)
+    for secs in (10, 20, 30, 40, 50):
+        run_session(0, secs)
+    check("only the last 5 kept, newest first", [r[0] for r in hst[0].data.session_history] == [50, 40, 30, 20, 10])
+    check("total uptime still counts every session", abs(hst[0].current_uptime_seconds() - (total_before + 0.4 + 150)) < 1e-6)
+
+    window_hist._cards[2].toggle.click()
+    wait_idle(controller_hist)
+    _FakeClock.now += 90
+    controller_hist.shutdown()
+    window_hist.close()
+    pump(50)
+    check("closing the app while ON ends that session into the history", hst[2].data.session_history == [(90, "12/19/2026")])
+    hist_ini = configparser.ConfigParser()
+    hist_ini.read(os.path.join(hist_work_dir, "channels.ini"))
+    check("history saved to channels.ini", hist_ini.get("CH01", "history1", fallback=None) == "50 12/19/2026"
+          and hist_ini.get("CH01", "history5", fallback=None) == "10 12/19/2026")
+
+    controller_hist2 = make_app_controller(hist_work_dir)
+    window_hist2 = MainWindow(controller_hist2)
+    window_hist2.show()
+    check("history restored on relaunch", [r[0] for r in controller_hist2.channels.states[0].data.session_history] == [50, 40, 30, 20, 10])
+    check("a channel restored ON starts a fresh session", controller_hist2.channels.states[2].data.session_history == [(90, "12/19/2026")])
+    dialog = UptimeHistoryDialog(window_hist2, controller_hist2.channels)
+    t = dialog.table
+    check("dialog: 16 rows x 5 records", t.rowCount() == 16 and t.columnCount() == 5)
+    check("dialog headers match ECM", t.horizontalHeaderItem(0).text() == "Record 1 (Newest)" and t.horizontalHeaderItem(4).text() == "Record 5 (Oldest)"
+          and t.verticalHeaderItem(0).text() == "CH 01")
+    check("dialog cells: newest first, empty slots dashed",
+          t.item(0, 0).text() == "00:00:50  12/19/2026" and t.item(2, 0).text() == "00:01:30  12/19/2026"
+          and t.item(1, 0).text() == EMPTY_RECORD)
+    dialog.deleteLater()
+    controller_hist2.shutdown()
+    window_hist2.close()
+    cs.time = _real_time
+    pump(50)
+
     print("\n=== Uncaught exceptions during the run ===")
     check("no uncaught exceptions in any Qt slot", len(UNCAUGHT) == 0)
     for tb in UNCAUGHT:

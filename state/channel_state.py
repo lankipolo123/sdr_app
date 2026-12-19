@@ -1,5 +1,5 @@
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from PySide6.QtCore import QObject, Signal
 
 from .level_map import DEFAULT_RESUME_LEVEL
@@ -37,6 +37,14 @@ class ChannelStateData:
     # this, direct port of the C rewrite's
     # g_channel_uptime_base_seconds/g_channel_on_since_ms.
     uptime_base_seconds: float = 0.0
+    # ECM's Channel Uptime History: this channel's last few ON
+    # sessions, newest first, as (length in seconds, "MM/DD/YYYY" it
+    # ended). A session ends when the channel goes OFF, or when the app
+    # closes while it's still ON (ChannelState.end_session()).
+    session_history: list = field(default_factory=list)
+
+
+SESSION_HISTORY_LEN = 5
 
 
 class ChannelState(QObject):
@@ -67,13 +75,34 @@ class ChannelState(QObject):
         live = (time.monotonic() - self._on_since) if self._on_since is not None else 0.0
         return self.data.uptime_base_seconds + live
 
+    def _record_session(self, seconds: float):
+        if seconds < 1:
+            return
+        self.data.session_history.insert(0, (int(seconds), time.strftime("%m/%d/%Y")))
+        del self.data.session_history[SESSION_HISTORY_LEN:]
+
+    def end_session(self):
+        """Closes the current ON period into the history without
+        turning anything off - for app shutdown, where the hardware may
+        well stay on but this app stops tracking it. The total
+        (current_uptime_seconds()) is unchanged; a channel restored as
+        ON next launch starts a new session."""
+        if self._on_since is None:
+            return
+        session = time.monotonic() - self._on_since
+        self.data.uptime_base_seconds += session
+        self._on_since = None
+        self._record_session(session)
+
     def update(self, **kwargs):
         if "output_on" in kwargs and kwargs["output_on"] != self.data.output_on:
             if kwargs["output_on"]:
                 self._on_since = time.monotonic()
             elif self._on_since is not None:
-                self.data.uptime_base_seconds += time.monotonic() - self._on_since
+                session = time.monotonic() - self._on_since
+                self.data.uptime_base_seconds += session
                 self._on_since = None
+                self._record_session(session)
         for k, v in kwargs.items():
             setattr(self.data, k, v)
         self.changed.emit()

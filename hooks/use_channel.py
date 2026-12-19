@@ -6,7 +6,9 @@ from PySide6.QtCore import QObject, QTimer, Signal
 from services.middleware import dll_log_text
 from services.protocol import commands, constants as c
 from services.protocol.packet_parser import ParsedFrame, describe_command
-from state.channel_bands import CHANNEL_FREQ_MHZ, CHANNEL_BANDWIDTH_MHZ
+from state.band_modes import (
+    BAND_ALLOWED_WAVEFORMS, BAND_FULL, band_freq_bw, band_long_name, normalize_band,
+)
 from state.channel_state import ChannelState
 from state.level_map import LEVEL_TO_HEX, HEX_TO_LEVEL, LEVEL_LABELS_FULL
 from state.waveforms import DEFAULT_WAVEFORM, waveform_description
@@ -62,6 +64,7 @@ class ChannelController(QObject):
         # reject, and on cancel_pending().
         self._queued_mode: int | None = None
         self._queued_power_code: int | None = None
+        self._queued_band: int | None = None
 
 
     @property
@@ -97,28 +100,42 @@ class ChannelController(QObject):
         d = self.state.data
         return d.power_code if d.power_code is not None else LEVEL_TO_HEX[d.last_level]
 
+    def _current_band(self) -> int:
+        if self._queued_band is not None:
+            return self._queued_band
+        return normalize_band(self.address, self.state.data.band)
+
     def effective_mode(self) -> int:
         """The waveform this channel is on, or about to be on once what's
         queued settles - what the card's waveform dropdown shows."""
         return self._current_mode()
 
+    def effective_band(self) -> int:
+        """Same for the FL/UL/DL band."""
+        return self._current_band()
+
     def _clear_queued_signal(self):
         self._queued_mode = None
         self._queued_power_code = None
+        self._queued_band = None
 
-    def _send_signal(self, mode: int, power_code: int, label: str, state_update: dict):
+    def _send_signal(self, mode: int, power_code: int, label: str, state_update: dict, band: int | None = None):
         # Frequency/bandwidth are this channel's own real, fixed hardware
         # band (state/channel_bands.py) - always sent as-is, never a
         # shared guessed default, matching sdr_c's channel_set_level()
         # (always calls channel_freq_mhz(index)/channel_bandwidth_mhz(index),
         # no blind-default fallback exists on that side at all). Sending
         # a WRONG channel's frequency here would be a real RF correctness
-        # bug, not a display-only one.
-        freq = CHANNEL_FREQ_MHZ[self.address]
-        bandwidth = CHANNEL_BANDWIDTH_MHZ[self.address]
+        # bug, not a display-only one. While a channel is on its UL or DL
+        # band (ECM's split bands, state/band_modes.py) that half's own
+        # centre/bandwidth goes out instead - the same bytes ECM's
+        # transit.dll sends for it.
+        band = self._current_band() if band is None else normalize_band(self.address, band)
+        freq, bandwidth = band_freq_bw(self.address, band)
         frame = commands.set_signal(self.wire_address, mode, freq, bandwidth, power_code)
         self._queued_mode = mode
         self._queued_power_code = power_code
+        self._queued_band = band
         self._enqueue(frame, label, state_update)
 
     def set_power(self, power_code: int):
@@ -126,25 +143,63 @@ class ChannelController(QObject):
         self._send_signal(self._current_mode(), power_code, f"Power -> {level_name}", {"power_code": power_code})
 
     def set_mode(self, mode: int):
-        self._send_signal(mode, self._current_power_code(), f"Mode -> {waveform_description(mode)}", {"mode": mode})
+        label = f"Mode -> {waveform_description(mode)}"
+        update = {"mode": mode}
+        band = None
+        if mode not in BAND_ALLOWED_WAVEFORMS and self._current_band() != BAND_FULL:
+            # ECM only runs UL/DL with PRN Mode 1-3 - CW goes back to the
+            # full band in the same frame.
+            band = BAND_FULL
+            update["band"] = BAND_FULL
+            label += ", band -> Full"
+        self._send_signal(mode, self._current_power_code(), label, update, band=band)
 
-    def resume_output(self, power_code: int):
+    def can_use_split_band(self) -> bool:
+        return self._current_mode() in BAND_ALLOWED_WAVEFORMS
+
+    def set_band(self, band: int) -> bool:
+        """ECM's FL/UL/DL buttons. UL/DL transmit at High only - ECM's
+        frames for them always carry power 00 and it locks the power
+        ladder while one is active - so switching to one forces High;
+        going back to FL keeps the current level. Returns False (nothing
+        sent) for a band this channel doesn't have, or UL/DL while it's
+        on CW."""
+        band = normalize_band(self.address, band)
+        if band != BAND_FULL and not self.can_use_split_band():
+            return False
+        if band != BAND_FULL:
+            power_code = LEVEL_TO_HEX[3]
+            update = {"band": band, "power_code": power_code}
+        else:
+            power_code = self._current_power_code()
+            update = {"band": band}
+        freq, bandwidth = band_freq_bw(self.address, band)
+        self._send_signal(
+            self._current_mode(), power_code,
+            f"Band -> {band_long_name(self.address, band)} ({freq} MHz, {bandwidth} MHz wide)",
+            update, band=band,
+        )
+        return True
+
+    def ensure_output_on(self):
         if self._last_queued_output_on is not True:
             self.turn_output_on()
+
+    def resume_output(self, power_code: int):
+        self.ensure_output_on()
         self.set_power(power_code)
 
     def apply_defaults(self):
         """Reset to Default for one channel: Output ON, then PRN Mode 1 at
-        HIGH in a single Signal Control frame - same as sdr_c's
-        on_reset_to_default_clicked(), which also forces the waveform
-        back to Pseudo Random Noise rather than keeping whatever the
-        channel was last set to."""
-        if self._last_queued_output_on is not True:
-            self.turn_output_on()
+        HIGH on the full band in a single Signal Control frame - same as
+        sdr_c's on_reset_to_default_clicked(), which also forces the
+        waveform back to Pseudo Random Noise rather than keeping whatever
+        the channel was last set to."""
+        self.ensure_output_on()
         high = LEVEL_TO_HEX[3]
         self._send_signal(
-            DEFAULT_WAVEFORM, high, f"Defaults -> {waveform_description(DEFAULT_WAVEFORM)}, High",
-            {"mode": DEFAULT_WAVEFORM, "power_code": high},
+            DEFAULT_WAVEFORM, high, f"Defaults -> {waveform_description(DEFAULT_WAVEFORM)}, Full band, High",
+            {"mode": DEFAULT_WAVEFORM, "power_code": high, "band": BAND_FULL}, band=BAND_FULL,
         )
 
     def read_status(self):

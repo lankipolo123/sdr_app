@@ -778,6 +778,192 @@ def main():
     window_spec.close()
     pump(50)
 
+    print("\n=== FL / UL / DL bands (ECM's split-band buttons) ===")
+    from state.band_modes import BAND_FULL, BAND_UL, BAND_DL, SPLIT_BANDS
+
+    # Every UL/DL Signal Control frame ECM's transit.dll sends, read out
+    # of the DLL itself - tokens X#UL<ch>, X#DL<ch>, plus M2/M3 for PRN
+    # Mode 2/3 (no suffix = PRN Mode 1). Power byte is always 00 (High).
+    ECM_SPLIT_FRAMES = {
+        "X#UL1": "7E 7E 02 01 05 00 02 D5 02 00 0A 0D",
+        "X#DL1": "7E 7E 02 01 05 00 03 0C 02 00 0A 0D",
+        "X#UL1M2": "7E 7E 02 01 05 01 02 D5 02 00 0A 0D",
+        "X#DL1M2": "7E 7E 02 01 05 01 03 0C 02 00 0A 0D",
+        "X#UL1M3": "7E 7E 02 01 05 02 02 D5 02 00 0A 0D",
+        "X#DL1M3": "7E 7E 02 01 05 02 03 0C 02 00 0A 0D",
+        "X#UL2": "7E 7E 02 02 05 00 03 3D 01 00 0A 0D",
+        "X#DL2": "7E 7E 02 02 05 00 03 6A 01 00 0A 0D",
+        "X#UL2M2": "7E 7E 02 02 05 01 03 3D 01 00 0A 0D",
+        "X#DL2M2": "7E 7E 02 02 05 01 03 6A 01 00 0A 0D",
+        "X#UL2M3": "7E 7E 02 02 05 02 03 3D 01 00 0A 0D",
+        "X#DL2M3": "7E 7E 02 02 05 02 03 6A 01 00 0A 0D",
+        "X#UL3": "7E 7E 02 03 05 00 03 79 02 00 0A 0D",
+        "X#DL3": "7E 7E 02 03 05 00 03 AE 02 00 0A 0D",
+        "X#UL3M2": "7E 7E 02 03 05 01 03 79 02 00 0A 0D",
+        "X#DL3M2": "7E 7E 02 03 05 01 03 AE 02 00 0A 0D",
+        "X#UL3M3": "7E 7E 02 03 05 02 03 79 02 00 0A 0D",
+        "X#DL3M3": "7E 7E 02 03 05 02 03 AE 02 00 0A 0D",
+        "X#UL5": "7E 7E 02 05 05 00 06 D3 03 00 0A 0D",
+        "X#DL5": "7E 7E 02 05 05 00 07 32 03 00 0A 0D",
+        "X#UL5M2": "7E 7E 02 05 05 01 06 D3 03 00 0A 0D",
+        "X#DL5M2": "7E 7E 02 05 05 01 07 32 03 00 0A 0D",
+        "X#UL5M3": "7E 7E 02 05 05 02 06 D3 03 00 0A 0D",
+        "X#DL5M3": "7E 7E 02 05 05 02 07 32 03 00 0A 0D",
+        "X#UL6": "7E 7E 02 06 05 00 07 9E 03 00 0A 0D",
+        "X#DL6": "7E 7E 02 06 05 00 08 5C 03 00 0A 0D",
+        "X#UL6M2": "7E 7E 02 06 05 01 07 9E 03 00 0A 0D",
+        "X#DL6M2": "7E 7E 02 06 05 01 08 5C 03 00 0A 0D",
+        "X#UL6M3": "7E 7E 02 06 05 02 07 9E 03 00 0A 0D",
+        "X#DL6M3": "7E 7E 02 06 05 02 08 5C 03 00 0A 0D",
+        "X#UL7": "7E 7E 02 07 05 00 09 06 01 00 0A 0D",
+        "X#DL7": "7E 7E 02 07 05 00 09 15 01 00 0A 0D",
+        "X#UL7M2": "7E 7E 02 07 05 01 09 06 01 00 0A 0D",
+        "X#DL7M2": "7E 7E 02 07 05 01 09 15 01 00 0A 0D",
+        "X#UL7M3": "7E 7E 02 07 05 02 09 06 01 00 0A 0D",
+        "X#DL7M3": "7E 7E 02 07 05 02 09 15 01 00 0A 0D",
+    }
+    built_ok = True
+    for token, hex_bytes in ECM_SPLIT_FRAMES.items():
+        kind, rest = token[2:4], token[4:]
+        channel = int(rest.split("M")[0])
+        mode = {"": 0, "2": 1, "3": 2}[rest.split("M")[1] if "M" in rest else ""]
+        band = BAND_UL if kind == "UL" else BAND_DL
+        freq, bw = SPLIT_BANDS[channel - 1][band]
+        if commands.set_signal(channel, mode, freq, bw, LEVEL_TO_HEX[3]) != bytes.fromhex(hex_bytes):
+            built_ok = False
+            print("   mismatch:", token)
+    check("all 36 UL/DL frames built byte-for-byte identical to ECM's DLL", built_ok and len(ECM_SPLIT_FRAMES) == 36)
+
+    band_sdr = FakeSDR(present=True)
+    install_fake_dll(band_sdr)
+    band_work_dir = tempfile.mkdtemp(prefix="sdr_dry_run_band_")
+    controller_band = make_app_controller(band_work_dir)
+    controller_band.waveform_auth.set_local_password("rack-pass")
+    window_band = MainWindow(controller_band)
+    window_band.show()
+    cards_b = window_band._cards
+    bst = controller_band.channels.states
+
+    check(
+        "band buttons on exactly CH1-3 and CH5-7",
+        [a + 1 for a in range(MAX_CHANNELS) if cards_b[a].band_buttons] == [1, 2, 3, 5, 6, 7],
+    )
+    check("CH1 labelled FL / UL / DL", [b.text() for b in cards_b[0].band_buttons.values()] == ["FL", "UL", "DL"])
+    check("CH7 (TDD) labelled FL / T1 / T2", [b.text() for b in cards_b[6].band_buttons.values()] == ["FL", "T1", "T2"])
+    check(
+        "channel OFF: FL selected, UL/DL greyed out",
+        cards_b[0].band_buttons[BAND_FULL].isChecked()
+        and not cards_b[0].band_buttons[BAND_UL].isEnabled() and not cards_b[0].band_buttons[BAND_DL].isEnabled(),
+    )
+    check("card shows the full band range", cards_b[0].freq_label.text() == "703-803 MHz")
+
+    cards_b[0].toggle.click()
+    wait_idle(controller_band)
+    check("channel ON + PRN Mode 1: UL/DL enabled", cards_b[0].band_buttons[BAND_UL].isEnabled())
+    band_sdr.sent_frames.clear()
+    cards_b[0].band_buttons[BAND_UL].click()
+    check("slider locked the moment UL is picked", not cards_b[0].slider.isEnabled() and cards_b[0].slider.value() == 3)
+    wait_idle(controller_band)
+    check("CH1 UL sends exactly ECM's X#UL1 frame", band_sdr.sent_frames == [bytes.fromhex(ECM_SPLIT_FRAMES["X#UL1"])])
+    check("state: band UL, power High", bst[0].data.band == BAND_UL and bst[0].data.power_code == LEVEL_TO_HEX[3])
+    check("card shows the uplink range", cards_b[0].freq_label.text() == "700-750 MHz")
+    check("UL button checked, slider still locked after it settles",
+          cards_b[0].band_buttons[BAND_UL].isChecked() and not cards_b[0].slider.isEnabled())
+
+    band_sdr.sent_frames.clear()
+    ask_script.append(["rack-pass"])
+    pick_waveform(cards_b[0], c.MODE_LINEAR_SWEEP)
+    wait_idle(controller_band)
+    check("waveform change on UL stays on UL: ECM's X#UL1M2", band_sdr.sent_frames == [bytes.fromhex(ECM_SPLIT_FRAMES["X#UL1M2"])])
+    band_sdr.sent_frames.clear()
+    cards_b[0].band_buttons[BAND_DL].click()
+    wait_idle(controller_band)
+    check("DL while on PRN Mode 2: ECM's X#DL1M2", band_sdr.sent_frames == [bytes.fromhex(ECM_SPLIT_FRAMES["X#DL1M2"])])
+
+    band_sdr.sent_frames.clear()
+    ask_script.append(["rack-pass"])
+    pick_waveform(cards_b[0], c.MODE_SINGLE)
+    wait_idle(controller_band)
+    check(
+        "CW drops the channel back to the full band in the same frame",
+        band_sdr.sent_frames == [commands.set_signal(1, c.MODE_SINGLE, CHANNEL_FREQ_MHZ[0], CHANNEL_BANDWIDTH_MHZ[0], LEVEL_TO_HEX[3])]
+        and bst[0].data.band == BAND_FULL,
+    )
+    check("on CW: UL/DL greyed out, slider free again",
+          not cards_b[0].band_buttons[BAND_UL].isEnabled() and cards_b[0].slider.isEnabled()
+          and cards_b[0].band_buttons[BAND_FULL].isChecked())
+
+    pick_waveform(cards_b[0], c.MODE_WHITE_NOISE)
+    cards_b[6].toggle.click()
+    wait_idle(controller_band)
+    band_sdr.sent_frames.clear()
+    cards_b[6].band_buttons[BAND_DL].click()
+    wait_idle(controller_band)
+    check("CH7 T2 sends ECM's X#DL7", band_sdr.sent_frames == [bytes.fromhex(ECM_SPLIT_FRAMES["X#DL7"])])
+    band_sdr.sent_frames.clear()
+    cards_b[6].band_buttons[BAND_FULL].click()
+    wait_idle(controller_band)
+    check(
+        "FL goes back to the channel's own full band at the current level",
+        band_sdr.sent_frames == [commands.set_signal(7, c.MODE_WHITE_NOISE, CHANNEL_FREQ_MHZ[6], CHANNEL_BANDWIDTH_MHZ[6], LEVEL_TO_HEX[3])]
+        and cards_b[6].slider.isEnabled(),
+    )
+
+    print("\n=== Bands vs Bulk Level, persistence, defaults ===")
+    cards_b[1].toggle.click()
+    wait_idle(controller_band)
+    cards_b[1].band_buttons[BAND_UL].click()
+    wait_idle(controller_band)
+    controller_band.selection.select_all([1, 2])
+    cards_b[2].toggle.click()
+    wait_idle(controller_band)
+    band_sdr.sent_frames.clear()
+    window_band.bulk_actions_bar._on_bulk_level(1)
+    wait_idle(controller_band)
+    check("Bulk Low skips the UL channel (power stays High)", bst[1].data.power_code == LEVEL_TO_HEX[3] and bst[1].data.band == BAND_UL)
+    check("Bulk Low still sets the full-band channel", bst[2].data.power_code == LEVEL_TO_HEX[1])
+    check("skip logged", any("skipped CH02" in window_band.logs_panel.list.item(i).text() for i in range(window_band.logs_panel.list.count())))
+
+    controller_band.shutdown()
+    window_band.close()
+    pump(50)
+    band_ini = configparser.ConfigParser()
+    band_ini.read(os.path.join(band_work_dir, "channels.ini"))
+    check("channels.ini stores the band", band_ini.get("CH02", "band", fallback=None) == "UL" and band_ini.get("CH01", "band", fallback=None) == "FL")
+
+    controller_band2 = make_app_controller(band_work_dir)
+    window_band2 = MainWindow(controller_band2)
+    window_band2.show()
+    pump(100)
+    card_b2 = window_band2._cards[1]
+    check("band restored on relaunch", controller_band2.channels.states[1].data.band == BAND_UL)
+    check("restored card: UL checked, uplink range, slider locked",
+          card_b2.band_buttons[BAND_UL].isChecked() and card_b2.freq_label.text() == "819-839 MHz"
+          and not card_b2.slider.isEnabled())
+    window_band2.summary_panel._on_reset_to_default()
+    wait_idle(controller_band2)
+    check("Reset to Default puts every channel back on the full band",
+          all(st_.data.band == BAND_FULL for st_ in controller_band2.channels.states.values())
+          and card_b2.band_buttons[BAND_FULL].isChecked() and card_b2.slider.isEnabled())
+
+    st2 = controller_band2.channels.states
+    st2[1].update(band=BAND_UL)
+    save_config_slot(controller_band2.config, "Bay A", {1: st2[1]})
+    st2[1].update(band=BAND_FULL)
+    controller_band2.channels.controllers[1].turn_output_off()
+    wait_idle(controller_band2)
+    cmd.ConfigManagerDialog = _FakeConfigDialog
+    band_sdr.sent_frames.clear()
+    window_band2.summary_panel._on_load_config_clicked()
+    wait_idle(controller_band2)
+    cmd.ConfigManagerDialog = real_dialog
+    check("Load Config brings a saved UL band back (ON + ECM's X#UL2 frame)",
+          st2[1].data.band == BAND_UL and st2[1].data.output_on
+          and band_sdr.sent_frames[-1] == bytes.fromhex(ECM_SPLIT_FRAMES["X#UL2"]))
+    controller_band2.shutdown()
+    window_band2.close()
+    pump(50)
+
     print("\n=== Uncaught exceptions during the run ===")
     check("no uncaught exceptions in any Qt slot", len(UNCAUGHT) == 0)
     for tb in UNCAUGHT:

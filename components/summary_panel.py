@@ -12,6 +12,7 @@ from styles import theme_colors
 from styles.thermal_color import vivid_thermal_color
 from state.level_map import LEVEL_TO_HEX
 from state.waveforms import PROTECTED_WAVEFORMS, WAVEFORM_LABELS
+from state.band_modes import BAND_FULL
 from .password_dialog import request_waveform_access
 
 READOUT_H = 72
@@ -405,7 +406,7 @@ class SummaryPanel(Card):
             if not self.app.safety.allow_power_on(address):
                 skipped += 1
                 continue
-            to_apply.append((controller, entry.get("mode"), code))
+            to_apply.append((controller, entry.get("mode"), code, entry.get("band")))
 
         # Each channel's saved waveform comes back too (ECM's config
         # manager restores its modulation the same way). One password
@@ -413,7 +414,7 @@ class SummaryPanel(Card):
         # those channels keep their current waveform and only get their
         # ON/level applied.
         protected = [
-            ctrl for ctrl, mode, _code in to_apply
+            ctrl for ctrl, mode, _code, _band in to_apply
             if mode in PROTECTED_WAVEFORMS and mode != ctrl.effective_mode()
         ]
         waveforms_allowed = True
@@ -426,17 +427,26 @@ class SummaryPanel(Card):
                 ),
             )
         kept = 0
-        for controller, mode, code in to_apply:
+        for controller, mode, code, band in to_apply:
             if mode in WAVEFORM_LABELS and mode != controller.effective_mode():
                 if mode in PROTECTED_WAVEFORMS and not waveforms_allowed:
                     kept += 1
                 else:
                     controller.set_mode(mode)
+            applied += 1
+            # A saved UL/DL band comes back as that band (always at
+            # High); if the waveform it needs wasn't authorized it falls
+            # through to the full band at the saved level instead.
+            if band not in (None, BAND_FULL):
+                controller.ensure_output_on()
+                if controller.set_band(band):
+                    continue
+            if controller.effective_band() != BAND_FULL:
+                controller.set_band(BAND_FULL)
             if controller.state.data.output_on:
                 controller.set_power(code)
             else:
                 controller.resume_output(code)
-            applied += 1
         status = f"Config loaded: {applied} applied"
         if skipped:
             status += f", {skipped} skipped (kill switch tripped)"

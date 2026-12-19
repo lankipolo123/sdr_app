@@ -7,7 +7,7 @@ from PySide6.QtGui import QPainter, QColor, QPen, QFont
 from .card import Card
 from styles import theme_colors
 from state.level_map import HEX_TO_LEVEL
-from state.channel_bands import CHANNEL_FREQ_MHZ, CHANNEL_BANDWIDTH_MHZ
+from state.band_modes import BAND_FULL, band_freq_bw, band_long_name, normalize_band
 from services.protocol import constants as c
 from state.waveforms import DEFAULT_WAVEFORM, waveform_description
 from hooks.use_channels import MAX_CHANNELS
@@ -153,12 +153,15 @@ class SpectrumPlot(QWidget):
         state = self.channels.get_state(self.unit_index)
         d = state.data
         mode_name = waveform_description(_trace_mode(state))
+        band = normalize_band(self.unit_index, d.band)
+        if band != BAND_FULL:
+            mode_name += f" - {band_long_name(self.unit_index, band)}"
         caption = mode_name if d.output_on else f"{mode_name} - STANDBY"
         self._draw_channel_spectrum(painter, grid_rect, state, caption=caption)
 
         axis_rect = QRect(rect.left(), grid_rect.bottom(), rect.width(), AXIS_H)
-        freq = CHANNEL_FREQ_MHZ[self.unit_index]
-        half_bw = CHANNEL_BANDWIDTH_MHZ[self.unit_index] // 2
+        freq, bandwidth = band_freq_bw(self.unit_index, d.band)
+        half_bw = bandwidth // 2
         painter.setFont(self._label_font)
         painter.setPen(QColor(theme_colors.TEXT_MUTED))
         lo_rect = QRect(grid_rect.left(), axis_rect.top(), 60, axis_rect.height())

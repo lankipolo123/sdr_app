@@ -2,6 +2,7 @@ import configparser
 import os
 
 from services.protocol import constants as c
+from state.band_modes import BAND_FROM_STORE_NAME, BAND_STORE_NAMES, normalize_band
 from state.level_map import LEVEL_LABELS
 from .app_paths import user_data_dir
 
@@ -37,6 +38,10 @@ def load_channel_states(path: str = CHANNEL_STORE_PATH) -> dict[int, dict]:
         if mode_name in _MODE_NAME_TO_CODE:
             entry["mode"] = _MODE_NAME_TO_CODE[mode_name]
 
+        band_name = parser.get(section, "band", fallback=None)
+        if band_name in BAND_FROM_STORE_NAME:
+            entry["band"] = normalize_band(address, BAND_FROM_STORE_NAME[band_name])
+
         power_name = parser.get(section, "power", fallback=None)
         if power_name in _LEVEL_NAME_TO_LEVEL:
             entry["last_level"] = _LEVEL_NAME_TO_LEVEL[power_name]
@@ -67,6 +72,7 @@ def save_channel_states(states: dict, path: str = CHANNEL_STORE_PATH):
         section = f"CH{state.display_number:02d}"
         parser[section] = {
             "mode": c.MODE_NAMES.get(d.mode, c.MODE_NAMES[c.BLIND_DEFAULT_MODE]),
+            "band": BAND_STORE_NAMES[normalize_band(d.address, d.band)],
             "power": LEVEL_LABELS[d.last_level],
             "output": "on" if d.output_on else "off",
             "uptimeseconds": str(int(state.current_uptime_seconds())),

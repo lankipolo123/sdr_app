@@ -14,6 +14,10 @@ class ChannelStateData:
     bandwidth_mhz: int | None = None
     power_code: int | None = None
     last_level: int = DEFAULT_RESUME_LEVEL
+    # ECM's FL/UL/DL band (state/band_modes.py): BAND_FULL = the
+    # channel's whole band, BAND_UL/BAND_DL = just its uplink/downlink
+    # half. Only CH1-3 and CH5-7 can be anything but full.
+    band: int = 0
     # Tracked for parity with sdr_c's ChannelState.unconfirmed
     # (channels.h) - true whenever the last applied state was optimistic
     # (settled on timeout, never ACKed), false once/if a real confirmed

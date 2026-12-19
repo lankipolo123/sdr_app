@@ -293,6 +293,10 @@ class MainWindow(QMainWindow):
             "Uptime History", self._on_uptime_history_clicked,
             "Each channel's last 5 ON sessions (ECM's Channel Uptime History)",
         )
+        self.save_report_btn = self.logs_panel.add_header_button(
+            "Save Report", self._on_save_report_clicked,
+            "Save a CSV system report: every channel's settings and uptime, plus these log lines",
+        )
         sidebar.addWidget(self.logs_panel, 2)
 
         # Sidebar gets a bigger share of the growth than sdr_c's own
@@ -530,6 +534,26 @@ class MainWindow(QMainWindow):
         from components.uptime_history_dialog import UptimeHistoryDialog
         dialog = UptimeHistoryDialog(self, self.app.channels)
         dialog.exec()
+
+    def _on_save_report_clicked(self):
+        import os
+        from PySide6.QtWidgets import QFileDialog, QMessageBox
+        from utils.system_report import DEFAULT_REPORT_NAME, build_system_report, write_system_report
+
+        path, _filter = QFileDialog.getSaveFileName(
+            self, "Save System Report",
+            os.path.join(os.path.expanduser("~"), DEFAULT_REPORT_NAME),
+            "CSV Files (*.csv);;All Files (*)",
+        )
+        if not path:
+            return
+        try:
+            write_system_report(path, build_system_report(self.app, self.logs_panel.all_lines()))
+        except OSError as e:
+            QMessageBox.critical(self, "Error", f"Failed to save system report:\n{e}")
+            return
+        self.app.log_event(f"System report saved to {path}")
+        QMessageBox.information(self, "Success", f"System report successfully saved to:\n{path}")
 
     def _on_event_logged(self, line: str):
         self.logs_panel.append_line(line)

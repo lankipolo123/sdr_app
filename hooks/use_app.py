@@ -4,7 +4,9 @@ from collections import deque
 from PySide6.QtCore import QObject, QTimer, Signal
 
 from services.middleware import describe_send_result
+from state.temp_status import ALARM_TIERS, NO_DATA, is_escalation, temp_status
 from utils import ConfigService, setup_logger
+from utils.audio_alerts import AudioAlerts
 from utils.sensor_log import SensorLogWriter
 from .use_channels import ChannelManager
 from .use_sensor import SensorController
@@ -30,6 +32,7 @@ class AppController(QObject):
     # main window shows these in its Logs panel next to the TX/RX lines.
     event_logged = Signal(str)
     tx_recorded = Signal()
+    temp_status_changed = Signal(str)  # ECM tier: OPTIMAL / NORMAL / LOW ALERT / WARNING / CRITICAL / NO DATA
 
     def __init__(self, config: ConfigService | None = None, logger=None):
         # config/logger are injectable (rather than always constructed
@@ -39,6 +42,8 @@ class AppController(QObject):
         super().__init__()
         self.config = config or ConfigService()
         self.logger = logger or setup_logger(self.config.get("log_folder", "logs"))
+        self.audio = AudioAlerts(self.config)
+        self.temp_status = NO_DATA
         self.channels = ChannelManager(self.config, self.logger)
         # (accepted, channel number, return code), oldest first.
         self.tx_history: deque = deque(maxlen=TX_HISTORY_LEN)
@@ -85,6 +90,7 @@ class AppController(QObject):
         self._last_tx_code[channel] = code if not ok else "ok"
         if not ok and code != previous:
             self.log_event(f"CH{channel:02d}: {describe_send_result(code)}")
+            self.audio.play("error")
         elif ok and previous not in ("ok", "none"):
             self.log_event(f"CH{channel:02d}: commands accepted again")
 
@@ -92,8 +98,21 @@ class AppController(QObject):
         return int(self._uptime_base + (time.monotonic() - self._session_start))
 
     def _on_sensor_changed(self):
-        self.safety.on_sensor_reading(self.sensor.average_temperature())
+        avg = self.sensor.average_temperature()
+        self.safety.on_sensor_reading(avg)
         self.sensor_log.tick(self.sensor.units)
+        self._update_temp_status(avg)
+
+    def _update_temp_status(self, avg):
+        status = temp_status(avg)
+        if status == self.temp_status:
+            return
+        previous, self.temp_status = self.temp_status, status
+        reading = f" ({avg:.1f} C average)" if avg is not None else ""
+        self.log_event(f"TEMP STATUS: {status}{reading}")
+        if status in ALARM_TIERS and is_escalation(previous, status):
+            self.audio.play("error")
+        self.temp_status_changed.emit(status)
 
     def _on_uptime_tick(self):
         seconds = self.current_uptime_seconds()

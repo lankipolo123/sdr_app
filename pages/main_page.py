@@ -344,6 +344,21 @@ class MainWindow(QMainWindow):
         force_trip_btn.clicked.connect(self._on_force_trip_clicked)
         self.title_bar.add_action_widget(force_trip_btn)
 
+        # ECM's alert sounds (utils/audio_alerts.py) - on by default,
+        # mutable here; the choice is remembered.
+        self.sound_btn = QPushButton()
+        self.sound_btn.setCursor(Qt.PointingHandCursor)
+        self.sound_btn.setCheckable(True)
+        self.sound_btn.setChecked(self.app.audio.enabled)
+        self.sound_btn.setStyleSheet(
+            f"QPushButton {{ background: transparent; color: {theme_colors.TEXT_MUTED}; border: 1px solid {theme_colors.BORDER_SUBTLE}; "
+            f"border-radius: 4px; font-size: 10px; padding: 3px 8px; }}"
+            f"QPushButton:checked {{ color: {theme_colors.ACCENT_BLUE}; border-color: {theme_colors.ACCENT_BLUE}; }}"
+        )
+        self.sound_btn.toggled.connect(self._on_sound_toggled)
+        self._refresh_sound_btn()
+        self.title_bar.add_action_widget(self.sound_btn)
+
     def _build_channels_scroll(self) -> QScrollArea:
         scroll = QScrollArea()
         scroll.setObjectName("ChannelsScroll")
@@ -473,6 +488,17 @@ class MainWindow(QMainWindow):
         reading_count = sum(1 for u in self.app.sensor.units if u.has_reading)
         self.sensor_card.set_average_temperature(avg, bay_count, reading_count)
 
+    def _refresh_sound_btn(self):
+        on = self.app.audio.enabled
+        self.sound_btn.setText("Sound: On" if on else "Sound: Off")
+        self.sound_btn.setToolTip("Alert sounds are on - click to mute" if on else "Alert sounds are muted - click to turn on")
+
+    def _on_sound_toggled(self, checked: bool):
+        self.app.audio.set_enabled(checked)
+        self._refresh_sound_btn()
+        if checked:
+            self.app.audio.play("normal")
+
     def _on_force_trip_clicked(self):
         confirmed = ConfirmDialog.ask(
             self,
@@ -564,6 +590,7 @@ class MainWindow(QMainWindow):
         card = ChannelCard(
             controller, state, self.app.safety, self.app.selection,
             waveform_auth=self.app.waveform_auth, log_event=self.app.log_event,
+            play_sound=self.app.audio.play,
         )
         self._cards[address] = card
         self._reflow_grid()

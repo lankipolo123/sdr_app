@@ -93,6 +93,10 @@ class MainWindow(QMainWindow):
         self.app.channels.raw_rx.connect(self._on_raw_rx)
         self.app.event_logged.connect(self._on_event_logged)
         self.app.sensor.changed.connect(self._on_sensor_changed)
+        self._drop_alarm = None
+        self.app.watchdog.state_changed.connect(lambda _state: self._refresh_connection_card())
+        self.app.watchdog.dropped.connect(self._on_hardware_dropped)
+        self.app.watchdog.recovered.connect(self._on_hardware_recovered)
 
         self._build_ui()
 
@@ -689,23 +693,52 @@ class MainWindow(QMainWindow):
         # connect-then-immediately-disconnect, not a kept-open
         # connection (this app's channel commands each open their own
         # temp connection per send anyway - see
-        # use_channel.py's _find_and_open_connection()). Deliberately
-        # NOT run on an automatic recurring timer - sdr_c's own 100ms
-        # poll only re-invokes AutoConnectSDR() while disconnected, and
-        # stops calling it once connected (repeatedly calling
-        # connect+disconnect on an already-healthy link risked
-        # colliding with real channel commands using the same physical
-        # port). Callers that need it kept fresh call it themselves.
-        from hooks.use_connection import ConnectionController
-
-        probe = ConnectionController()
-        baud = self.app.config.get("baud_rate", 115200)
-        parity = self.app.config.get("parity", "N")
-        data_bits = self.app.config.get("data_bits", 8)
-        connected = probe.connect("DLL", baud, parity, data_bits)
-        probe.disconnect()
-        self.connection_status_card.set_connected(connected)
+        # use_channel.py's _find_and_open_connection()). Runs right
+        # away, outside the channels' PortScheduler, as it always has.
+        # The recurring checks (ECM's heartbeat / auto-reconnect) are
+        # the watchdog's own, and those DO wait in the PortScheduler
+        # queue so they can't collide with a real channel command on
+        # the same physical port (hooks/use_watchdog.py).
+        # The probe itself lives in AppController._probe_hardware(); going
+        # through the watchdog means every check here also tells it
+        # whether the rack is there.
+        connected = self.app.watchdog.probe_now()
+        self._refresh_connection_card(connected)
         return connected
+
+    def _refresh_connection_card(self, connected: bool | None = None):
+        from hooks.use_watchdog import CONNECTED, DROPPED
+
+        state = self.app.watchdog.state
+        if connected is None:
+            connected = state == CONNECTED
+        self.connection_status_card.set_connected(connected, searching=state == DROPPED)
+
+    def _on_hardware_dropped(self):
+        # ECM's _handle_unplugged_alarm(): a warning box, same title and
+        # text. Not modal - the watchdog keeps looking while it's up, and
+        # it closes itself when the rack comes back.
+        from PySide6.QtWidgets import QMessageBox
+
+        if self._drop_alarm is None:
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Warning)
+            box.setWindowTitle("CRITICAL ALARM - HARDWARE DROPPED")
+            box.setText("The physical connection to the hardware has been lost. Auto-reconnect watchdog active.")
+            box.setStandardButtons(QMessageBox.Ok)
+            box.setWindowModality(Qt.NonModal)
+            box.finished.connect(self._on_drop_alarm_closed)
+            self._drop_alarm = box
+        self._drop_alarm.show()
+        self._drop_alarm.raise_()
+
+    def _on_drop_alarm_closed(self, _result=None):
+        self._drop_alarm = None
+
+    def _on_hardware_recovered(self):
+        if self._drop_alarm is not None:
+            box, self._drop_alarm = self._drop_alarm, None
+            box.close()
 
     def start_launch_auto_power_on_retry(self):
         # Direct port of sdr_c's WM_TIMER background retry

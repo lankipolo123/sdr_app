@@ -1283,6 +1283,105 @@ def main():
     controller_temp2.shutdown()
     pump(50)
 
+    print("\n=== Hardware-drop alarm + auto-reconnect watchdog (ECM) ===")
+    from hooks.use_watchdog import HEARTBEAT_MS, RECONNECT_MS, CONNECTED, DROPPED, UNKNOWN
+    wd_sdr = FakeSDR(present=True, send_return_code=1)
+    install_fake_dll(wd_sdr)
+    wd_work_dir = tempfile.mkdtemp(prefix="sdr_dry_run_watchdog_")
+    controller_wd = make_app_controller(wd_work_dir)
+    window_wd = MainWindow(controller_wd)
+    window_wd.show()
+    wd_events = []
+    controller_wd.event_logged.connect(wd_events.append)
+    wd = controller_wd.watchdog
+    card_conn = window_wd.connection_status_card
+    check("rack found at startup -> watchdog connected, heartbeat running",
+          wd.state == CONNECTED and wd._timer.isActive() and wd._timer.interval() == HEARTBEAT_MS)
+    check("card reads Connected, no search line", card_conn.status_label.text() == "Connected"
+          and not card_conn.detail_label.isVisible())
+
+    # The heartbeat waits its turn in the channels' port queue.
+    blocker = object()
+    controller_wd.channels.port_scheduler.acquire(blocker, lambda: None)
+    calls_before = wd_sdr.connect_calls
+    wd.check()
+    check("heartbeat doesn't touch the port while a command holds it", wd_sdr.connect_calls == calls_before)
+    controller_wd.channels.port_scheduler.release(blocker)
+    check("heartbeat runs as soon as the port is free", wd_sdr.connect_calls == calls_before + 1
+          and wd.state == CONNECTED)
+
+    controller_wd.audio.played.clear()
+    wd_sdr.present = False
+    wd.check()
+    check("unplugged -> watchdog reports the drop", wd.state == DROPPED)
+    alarm = window_wd._drop_alarm
+    check("ECM's alarm box is up (not modal)", alarm is not None and alarm.isVisible()
+          and alarm.windowTitle() == "CRITICAL ALARM - HARDWARE DROPPED"
+          and alarm.text() == "The physical connection to the hardware has been lost. Auto-reconnect watchdog active."
+          and not alarm.isModal())
+    check("drop logged with ECM's wording", any("CRITICAL ALARM: Device dropped unexpectedly!" in e for e in wd_events))
+    check("drop plays the error tone", controller_wd.audio.played == ["error"])
+    check("card shows the dropped link and ECM's search line",
+          card_conn.status_label.text() == "Link Dropped" and card_conn.detail_label.isVisible()
+          and card_conn.detail_label.text() == "Searching for hardware...")
+    check("reconnect attempts every 5s while dropped", wd._timer.isActive() and wd._timer.interval() == RECONNECT_MS)
+    n_events = len(wd_events)
+    wd.check()
+    check("still gone: no second alarm or log line", len(wd_events) == n_events and controller_wd.audio.played == ["error"])
+
+    wd_sdr.present = True
+    pump(RECONNECT_MS + 700)
+    check("replugged -> found again by the reconnect timer on its own", wd.state == CONNECTED)
+    check("RECONNECT SUCCESS logged", any("RECONNECT SUCCESS: Hardware re-established" in e for e in wd_events))
+    check("alarm box closed itself", window_wd._drop_alarm is None and not alarm.isVisible())
+    check("card back to Connected", card_conn.status_label.text() == "Connected" and not card_conn.detail_label.isVisible())
+    check("back to the slower heartbeat", wd._timer.interval() == HEARTBEAT_MS)
+    check("recovery is status only - no channel was switched on by it",
+          not any(s.data.output_on for s in controller_wd.channels.states.values()))
+
+    wd_sdr.present = False
+    window_wd._cards[0].toggle.click()
+    wait_idle(controller_wd)
+    pump(100)
+    check("a command that finds no hardware gets the drop confirmed right away", wd.state == DROPPED)
+    wd_sdr.present = True
+    window_wd.connection_status_card.connect_btn.click()
+    check("Connect button also clears the alarm", wd.state == CONNECTED and window_wd._drop_alarm is None)
+    sent_before = len(wd_sdr.sent_frames)
+    window_wd._cards[1].toggle.click()
+    wait_idle(controller_wd)
+    check("commands go out normally after a reconnect", len(wd_sdr.sent_frames) > sent_before)
+    controller_wd.shutdown()
+    check("shutdown stops the watchdog", not wd._timer.isActive())
+    window_wd.close()
+    pump(50)
+
+    absent_sdr = FakeSDR(present=False)
+    install_fake_dll(absent_sdr)
+    controller_abs = make_app_controller()
+    window_abs = MainWindow(controller_abs)
+    window_abs.show()
+    controller_abs.watchdog.check()
+    check("never reached the rack: no alarm, no timer (the launch retry handles that)",
+          controller_abs.watchdog.state == UNKNOWN and window_abs._drop_alarm is None
+          and not controller_abs.watchdog._timer.isActive())
+    controller_abs.shutdown()
+    window_abs.close()
+
+    off_sdr = FakeSDR(present=True)
+    install_fake_dll(off_sdr)
+    off_dir = tempfile.mkdtemp(prefix="sdr_dry_run_watchdog_off_")
+    off_cfg = ConfigService(path=os.path.join(off_dir, "config.json"))
+    off_cfg.set("hardware_watchdog", False)
+    off_cfg.save()
+    controller_off = make_app_controller(off_dir)
+    window_off = MainWindow(controller_off)
+    check("config hardware_watchdog=false: no recurring checks",
+          controller_off.watchdog.state == CONNECTED and not controller_off.watchdog._timer.isActive())
+    controller_off.shutdown()
+    window_off.close()
+    pump(50)
+
     print("\n=== Uncaught exceptions during the run ===")
     check("no uncaught exceptions in any Qt slot", len(UNCAUGHT) == 0)
     for tb in UNCAUGHT:

@@ -1382,6 +1382,92 @@ def main():
     window_off.close()
     pump(50)
 
+    print("\n=== Single instance (ECM's QLockFile guard) ===")
+    from utils.single_instance import acquire_instance_lock, default_lock_path
+    lock_dir = tempfile.mkdtemp(prefix="sdr_dry_run_lock_")
+    lock_path = os.path.join(lock_dir, "instance.lock")
+    first_lock = acquire_instance_lock(lock_path)
+    check("first copy gets the lock", first_lock is not None and os.path.exists(lock_path))
+    check("a second copy is refused while the first runs", acquire_instance_lock(lock_path) is None)
+    first_lock.unlock()
+    again = acquire_instance_lock(lock_path)
+    check("after the first exits, a new copy starts fine", again is not None)
+    again.unlock()
+    from PySide6.QtCore import QCoreApplication, QSysInfo
+    with open(lock_path, "w") as f:
+        # What a copy that crashed leaves behind: a lock owned by a dead process.
+        f.write(f"999999\n{QCoreApplication.applicationName()}\n{QSysInfo.machineHostName()}\n")
+    stale = acquire_instance_lock(lock_path)
+    check("a lock left by a crashed copy is taken over", stale is not None)
+    if stale is not None:
+        stale.unlock()
+    from PySide6.QtCore import QDir
+    check("lock lives in the temp folder",
+          os.path.normpath(os.path.dirname(default_lock_path())) == os.path.normpath(QDir.tempPath())
+          and os.path.basename(default_lock_path()) == "PseudoRandomNoiseController_Instance.lock")
+
+    print("\n=== Editable company name (ECM's click-to-rename wordmark) ===")
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QInputDialog
+    co_sdr = FakeSDR(present=True)
+    install_fake_dll(co_sdr)
+    co_work_dir = tempfile.mkdtemp(prefix="sdr_dry_run_company_")
+    controller_co = make_app_controller(co_work_dir)
+    window_co = MainWindow(controller_co)
+    window_co.show()
+    co_events = []
+    controller_co.event_logged.connect(co_events.append)
+    check("wordmark defaults to HELIX DEFENSE", window_co.company_label.text() == "HELIX DEFENSE")
+    default_width = window_co.company_label.width()
+    prompts = []
+    answer = {"text": None}
+
+    def fake_input_exec(dialog):
+        prompts.append((dialog.windowTitle(), dialog.labelText(), dialog.textValue()))
+        if answer["text"] is None:
+            return QInputDialog.Rejected
+        dialog.setTextValue(answer["text"])
+        return QInputDialog.Accepted
+
+    real_input_exec = QInputDialog.exec
+    QInputDialog.exec = fake_input_exec
+    answer["text"] = "  MILITRONIX  "
+    QTest.mouseClick(window_co.company_label, Qt.LeftButton)
+    check("click opens ECM's Update Name prompt, prefilled",
+          prompts and prompts[-1] == ("Update Name", "Enter new Name:", "HELIX DEFENSE"))
+    check("new name shown (trimmed) and saved", window_co.company_label.text() == "MILITRONIX"
+          and controller_co.config.get("company_name") == "MILITRONIX")
+    check("rename logged", any("Company name -> MILITRONIX" in e for e in co_events))
+    check("width never changes with the name", window_co.company_label.width() == default_width)
+    from utils.system_report import build_system_report
+    check("Save Report header uses it", build_system_report(controller_co, [])[0] == ["MILITRONIX - System Report"])
+    answer["text"] = None
+    QTest.mouseClick(window_co.company_label, Qt.LeftButton)
+    check("Cancel keeps the name", window_co.company_label.text() == "MILITRONIX")
+    answer["text"] = "X" * 80
+    QTest.mouseClick(window_co.company_label, Qt.LeftButton)
+    check("very long names are capped at 40 characters", len(controller_co.config.get("company_name")) == 40)
+    long_font = window_co.company_label.fitted_font()
+    check("a long name shrinks to fit instead of widening the header", long_font.pixelSize() < 18)
+    answer["text"] = "   "
+    QTest.mouseClick(window_co.company_label, Qt.LeftButton)
+    check("an empty name goes back to the default", window_co.company_label.text() == "HELIX DEFENSE")
+    answer["text"] = "ACME RF"
+    QTest.mouseClick(window_co.company_label, Qt.LeftButton)
+    window_co._on_theme_toggle_requested()
+    check("survives a theme toggle rebuild", window_co.company_label.text() == "ACME RF")
+    window_co._on_theme_toggle_requested()
+    QInputDialog.exec = real_input_exec
+    controller_co.shutdown()
+    window_co.close()
+    pump(50)
+    controller_co2 = make_app_controller(co_work_dir)
+    window_co2 = MainWindow(controller_co2)
+    check("remembered across launches", window_co2.company_label.text() == "ACME RF")
+    controller_co2.shutdown()
+    window_co2.close()
+    pump(50)
+
     print("\n=== Uncaught exceptions during the run ===")
     check("no uncaught exceptions in any Qt slot", len(UNCAUGHT) == 0)
     for tb in UNCAUGHT:

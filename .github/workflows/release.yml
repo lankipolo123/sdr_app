@@ -52,6 +52,23 @@ jobs:
       - name: Build .exe
         run: python build_exe.py
 
+      - name: Self-test the built app
+        # A crash before main.py's own try/except would show PyInstaller's
+        # windowed error dialog and wait forever - cap it.
+        timeout-minutes: 5
+        # The app's modules ship encrypted, so PyInstaller can't see what
+        # they import - a module missing from build_exe.py's
+        # HIDDEN_IMPORTS would only break on the user's PC. main.py
+        # --self-test imports every encrypted module in the real built
+        # .exe and exits non-zero (stopping the release) if any fails.
+        shell: pwsh
+        run: |
+          $log = Join-Path $env:RUNNER_TEMP "self_test.log"
+          $env:SELF_TEST_LOG = $log
+          $p = Start-Process -FilePath "dist\Pseudo Random Noise Controller\Pseudo Random Noise Controller.exe" -ArgumentList "--self-test" -Wait -PassThru
+          if (Test-Path $log) { Get-Content $log } else { Write-Host "no self-test log written" }
+          if ($p.ExitCode -ne 0) { Write-Error "self-test failed (exit $($p.ExitCode))"; exit 1 }
+
       - name: Zip the build
         # --onedir produces a folder (exe + its Python/Qt runtime), not
         # a single portable .exe - zip it so there's still one file to

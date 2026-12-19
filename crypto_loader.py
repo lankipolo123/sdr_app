@@ -90,3 +90,18 @@ def install() -> bool:
         return False
     sys.meta_path.insert(0, _EncryptedFinder(path))
     return True
+
+
+def encrypted_module_names() -> list[str]:
+    """Every module in the installed encrypted archive (dotted names) -
+    main.py's --self-test imports each one."""
+    for finder in sys.meta_path:
+        if isinstance(finder, _EncryptedFinder):
+            names = []
+            for entry in finder._names:
+                if entry.endswith("/__init__.pyenc"):
+                    names.append(entry[: -len("/__init__.pyenc")])
+                elif entry.endswith(".pyenc"):
+                    names.append(entry[: -len(".pyenc")])
+            return sorted(names)
+    return []

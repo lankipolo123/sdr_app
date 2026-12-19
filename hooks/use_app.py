@@ -112,6 +112,7 @@ class AppController(QObject):
     def shutdown(self):
         self._uptime_timer.stop()
         self.sensor.disconnect()
+        self.channels.end_sessions()
         self.channels.save_all()
         self.channels.shutdown()
         self._save_uptime()

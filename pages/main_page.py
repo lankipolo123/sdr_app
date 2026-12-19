@@ -289,6 +289,10 @@ class MainWindow(QMainWindow):
         # refused - pinned above the log lines it summarizes.
         self.tx_graph = TxLinkGraph(self.app)
         self.logs_panel.body_layout.insertWidget(0, self.tx_graph)
+        self.uptime_history_btn = self.logs_panel.add_header_button(
+            "Uptime History", self._on_uptime_history_clicked,
+            "Each channel's last 5 ON sessions (ECM's Channel Uptime History)",
+        )
         sidebar.addWidget(self.logs_panel, 2)
 
         # Sidebar gets a bigger share of the growth than sdr_c's own
@@ -521,6 +525,11 @@ class MainWindow(QMainWindow):
         encoded_value, _ = dll_decode_frame(data)
         main_display = encoded_value if encoded_value is not None else "[middleware unavailable]"
         self.logs_panel.append_line(f"RX CH{address:02d}: {main_display}")
+
+    def _on_uptime_history_clicked(self):
+        from components.uptime_history_dialog import UptimeHistoryDialog
+        dialog = UptimeHistoryDialog(self, self.app.channels)
+        dialog.exec()
 
     def _on_event_logged(self, line: str):
         self.logs_panel.append_line(line)

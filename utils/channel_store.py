@@ -59,6 +59,19 @@ def load_channel_states(path: str = CHANNEL_STORE_PATH) -> dict[int, dict]:
             except ValueError:
                 pass
 
+        history = []
+        for i in range(1, 6):
+            raw = parser.get(section, f"history{i}", fallback=None)
+            if not raw:
+                continue
+            try:
+                seconds_str, date_str = raw.split(" ", 1)
+                history.append((int(seconds_str), date_str.strip()))
+            except ValueError:
+                continue
+        if history:
+            entry["session_history"] = history
+
         if entry:
             result[address] = entry
     return result
@@ -77,6 +90,8 @@ def save_channel_states(states: dict, path: str = CHANNEL_STORE_PATH):
             "output": "on" if d.output_on else "off",
             "uptimeseconds": str(int(state.current_uptime_seconds())),
         }
+        for i, (seconds, date_str) in enumerate(d.session_history[:5], start=1):
+            parser[section][f"history{i}"] = f"{int(seconds)} {date_str}"
 
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w") as f:

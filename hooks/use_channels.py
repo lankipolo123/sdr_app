@@ -75,6 +75,8 @@ class ChannelManager(QObject):
                 state.data.output_on = saved["output_on"]
             if "uptime_seconds" in saved:
                 state.data.uptime_base_seconds = saved["uptime_seconds"]
+            if "session_history" in saved:
+                state.data.session_history = list(saved["session_history"])
         state.init_uptime_tracking()
         return state
 
@@ -98,6 +100,10 @@ class ChannelManager(QObject):
         parity = self.config.get("parity", "N")
         data_bits = self.config.get("data_bits", 8)
         _QueryAttempt(self, address, on, ports, baud, parity, data_bits).start()
+
+    def end_sessions(self):
+        for state in self.states.values():
+            state.end_session()
 
     def save_all(self):
         save_channel_states(self.states, self._channels_path)

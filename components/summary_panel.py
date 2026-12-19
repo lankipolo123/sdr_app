@@ -11,6 +11,8 @@ from .card import Card
 from styles import theme_colors
 from styles.thermal_color import vivid_thermal_color
 from state.level_map import LEVEL_TO_HEX
+from state.waveforms import PROTECTED_WAVEFORMS, WAVEFORM_LABELS
+from .password_dialog import request_waveform_access
 
 READOUT_H = 72
 MODE_ICON_SIZE = 96
@@ -385,31 +387,64 @@ class SummaryPanel(Card):
         saved_states = load_config_slot(self.app.config, dialog.result_name)
         applied = 0
         skipped = 0
+
         # A config only ever asserts "on" (see save_config_slot()'s own
         # comment on why) - loading one never turns a channel off, so
         # any channel not in the file, or saved off, is simply left
         # exactly as it already is.
-        for address, entry in saved_states.items():
+        to_apply = []
+        for address, entry in sorted(saved_states.items()):
             if not entry.get("output_on"):
                 continue
             controller = self.app.channels.controllers.get(address)
             if controller is None:
                 continue
-            level = entry.get("last_level", 0)
-            code = LEVEL_TO_HEX[level]
+            code = LEVEL_TO_HEX[entry.get("last_level", 0)]
             if code is None:
                 continue
             if not self.app.safety.allow_power_on(address):
                 skipped += 1
                 continue
+            to_apply.append((controller, entry.get("mode"), code))
+
+        # Each channel's saved waveform comes back too (ECM's config
+        # manager restores its modulation the same way). One password
+        # prompt covers every protected one in the config; without it
+        # those channels keep their current waveform and only get their
+        # ON/level applied.
+        protected = [
+            ctrl for ctrl, mode, _code in to_apply
+            if mode in PROTECTED_WAVEFORMS and mode != ctrl.effective_mode()
+        ]
+        waveforms_allowed = True
+        if protected:
+            waveforms_allowed = request_waveform_access(
+                self, self.app.waveform_auth, "their saved waveforms",
+                f"{len(protected)} channel{'s' if len(protected) != 1 else ''} in \"{dialog.result_name}\"",
+                on_denied=lambda: self.app.log_event(
+                    f'SECURITY ALERT: Access Denied - wrong password loading config "{dialog.result_name}"'
+                ),
+            )
+        kept = 0
+        for controller, mode, code in to_apply:
+            if mode in WAVEFORM_LABELS and mode != controller.effective_mode():
+                if mode in PROTECTED_WAVEFORMS and not waveforms_allowed:
+                    kept += 1
+                else:
+                    controller.set_mode(mode)
             if controller.state.data.output_on:
                 controller.set_power(code)
             else:
                 controller.resume_output(code)
             applied += 1
         status = f"Config loaded: {applied} applied"
-        status += f", {skipped} skipped (kill switch tripped)." if skipped else "."
+        if skipped:
+            status += f", {skipped} skipped (kill switch tripped)"
+        if kept:
+            status += f", {kept} kept their current waveform (no authorization)"
+        status += "."
         self.status_label.setText(status)
+        self.app.log_event(f'"{dialog.result_name}": {status}')
 
     def _on_highest_temps_clicked(self):
         from .logs_dialog import LogsDialog

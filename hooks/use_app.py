@@ -10,6 +10,7 @@ from utils.audio_alerts import AudioAlerts
 from utils.sensor_log import SensorLogWriter
 from .use_channels import ChannelManager
 from .use_sensor import SensorController
+from .use_watchdog import HardwareWatchdog
 from .use_safety import SafetyController
 from .use_selection import SelectionManager
 from .waveform_auth import WaveformAuth
@@ -49,6 +50,17 @@ class AppController(QObject):
         self.tx_history: deque = deque(maxlen=TX_HISTORY_LEN)
         self._last_tx_code: dict[int, object] = {}
         self.channels.tx_result.connect(self._on_tx_result)
+
+        # ECM's hardware-drop alarm + auto-reconnect watchdog
+        # (use_watchdog.py). Silent until the rack has been reached
+        # once this session. config "hardware_watchdog": false turns
+        # its timer off.
+        self.watchdog = HardwareWatchdog(
+            self.channels.port_scheduler, self._probe_hardware,
+            enabled=self.config.get("hardware_watchdog", True) is not False, parent=self,
+        )
+        self.watchdog.dropped.connect(self._on_hardware_dropped)
+        self.watchdog.recovered.connect(self._on_hardware_recovered)
 
         # Amplifier temperature/humidity sensors - a real, separate raw
         # serial (Modbus RTU) connection, unrelated to the RS-422/
@@ -93,6 +105,30 @@ class AppController(QObject):
             self.audio.play("error")
         elif ok and previous not in ("ok", "none"):
             self.log_event(f"CH{channel:02d}: commands accepted again")
+        if not ok and code == -1:
+            self.watchdog.verify_after_send_failure()
+
+    def _probe_hardware(self) -> bool:
+        # One AutoConnectSDR() + DisconnectSDR() - the same check the
+        # Connection card's Connect button has always done.
+        from .use_connection import ConnectionController
+
+        probe = ConnectionController()
+        connected = probe.connect(
+            "DLL",
+            self.config.get("baud_rate", 115200),
+            self.config.get("parity", "N"),
+            self.config.get("data_bits", 8),
+        )
+        probe.disconnect()
+        return connected
+
+    def _on_hardware_dropped(self):
+        self.log_event("CRITICAL ALARM: Device dropped unexpectedly!")
+        self.audio.play("error")
+
+    def _on_hardware_recovered(self):
+        self.log_event("RECONNECT SUCCESS: Hardware re-established")
 
     def current_uptime_seconds(self) -> int:
         return int(self._uptime_base + (time.monotonic() - self._session_start))
@@ -130,6 +166,7 @@ class AppController(QObject):
 
     def shutdown(self):
         self._uptime_timer.stop()
+        self.watchdog.stop()
         self.sensor.disconnect()
         self.channels.end_sessions()
         self.channels.save_all()

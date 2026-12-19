@@ -12,6 +12,7 @@ from components import (
     TitleBar, ResizableContainer, ConnectionStatusCard, SensorCard, SensorHeatmap,
     BulkActionsBar, KillSwitchBanner, SpectrumPanel, SummaryPanel,
 )
+from components.tx_link_graph import TxLinkGraph
 from hooks.use_channels import MAX_CHANNELS
 from services.middleware import dll_decode_frame
 from styles import theme_colors
@@ -284,6 +285,10 @@ class MainWindow(QMainWindow):
         self.logs_panel.setMaximumWidth(SIDEBAR_MAX_WIDTH)
         self.logs_panel.setMinimumHeight(150)
         self.logs_panel.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        # ECM's TX LINK strip - last 40 sends, green accepted / red
+        # refused - pinned above the log lines it summarizes.
+        self.tx_graph = TxLinkGraph(self.app)
+        self.logs_panel.body_layout.insertWidget(0, self.tx_graph)
         sidebar.addWidget(self.logs_panel, 2)
 
         # Sidebar gets a bigger share of the growth than sdr_c's own

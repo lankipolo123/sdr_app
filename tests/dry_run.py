@@ -964,6 +964,93 @@ def main():
     window_band2.close()
     pump(50)
 
+    print("\n=== TX LINK graph + ECM's SendCommandToSDR result codes ===")
+    import services.middleware as mw
+    from hooks.use_app import TX_HISTORY_LEN
+
+    # dll_send_command(): one SendCommandToSDR call per byte; a refused
+    # byte anywhere makes the whole frame's result that first error.
+    class _FakeFn:
+        def __init__(self, fn):
+            self.fn = fn
+
+        def __call__(self, *a):
+            return self.fn(*a)
+
+    codes_per_call = []
+
+    def _fake_tokens(hex_in, out, size):
+        out.value = hex_in
+        return 0
+
+    class _FakeDll:
+        CommandTokens = _FakeFn(_fake_tokens)
+        SendCommandToSDR = _FakeFn(lambda token, length: codes_per_call.pop(0))
+
+    real_get_dll = mw._get_dll
+    mw._get_dll = lambda: _FakeDll()
+    codes_per_call[:] = [1, 1, -2, 1, -3]
+    check("a refused byte mid-frame makes the frame's result that first error", mw.dll_send_command(b"\x01\x02\x03\x04\x05") == (-2, None))
+    codes_per_call[:] = [0, 5]
+    check("all bytes accepted -> last call's code", mw.dll_send_command(b"\x01\x02") == (5, None))
+    mw._get_dll = real_get_dll
+    check(
+        "ECM's wording for -1/-2/-3",
+        mw.describe_send_result(-1) == "Command Failed: Hardware Disconnected or Write Error (-1)"
+        and mw.describe_send_result(-2) == "Command Failed: Parsing Error / Invalid Hex Token (-2)"
+        and mw.describe_send_result(-3) == "Command Rejected: Invalid Command String / Channel-Frequency Mismatch (-3)",
+    )
+
+    tx_sdr = FakeSDR(present=True, send_return_code=1)
+    install_fake_dll(tx_sdr)
+    tx_work_dir = tempfile.mkdtemp(prefix="sdr_dry_run_tx_")
+    controller_tx = make_app_controller(tx_work_dir)
+    window_tx = MainWindow(controller_tx)
+    window_tx.show()
+    tx_events = []
+    controller_tx.event_logged.connect(tx_events.append)
+    check("TX LINK graph sits in the Logs panel", window_tx.tx_graph.parent() is not None and window_tx.tx_graph.isVisible())
+
+    window_tx._cards[0].toggle.click()
+    wait_idle(controller_tx)
+    check("accepted send recorded green", list(controller_tx.tx_history) == [(True, 1, 1)])
+    check("nothing logged for a normal accepted send", not tx_events)
+
+    tx_sdr.send_return_code = -2
+    window_tx._cards[0].toggle.click()
+    wait_idle(controller_tx)
+    window_tx._cards[0].toggle.click()
+    wait_idle(controller_tx)
+    check("refused sends recorded red with their code", list(controller_tx.tx_history)[-2:] == [(False, 1, -2), (False, 1, -2)])
+    check("the failure is logged once, not on every repeat",
+          sum("CH01: Command Failed: Parsing Error / Invalid Hex Token (-2)" in e for e in tx_events) == 1)
+    check("graph tooltip names the latest failure", "Parsing Error" in window_tx.tx_graph.toolTip())
+
+    tx_sdr.send_return_code = 0
+    window_tx._cards[0].toggle.click()
+    wait_idle(controller_tx)
+    check("recovery logged", any("CH01: commands accepted again" in e for e in tx_events))
+
+    tx_sdr.present = False
+    window_tx._cards[3].toggle.click()
+    wait_idle(controller_tx)
+    check("no hardware reachable -> red, ECM's -1", controller_tx.tx_history[-1] == (False, 4, -1)
+          and any("CH04: Command Failed: Hardware Disconnected or Write Error (-1)" in e for e in tx_events))
+
+    tx_sdr.present = True
+    for _ in range(25):
+        controller_tx.channels.controllers[5].turn_output_on()
+        controller_tx.channels.controllers[5].turn_output_off()
+    wait_idle(controller_tx, max_ms=60000)
+    check(f"history keeps only the last {TX_HISTORY_LEN} sends", len(controller_tx.tx_history) == TX_HISTORY_LEN)
+    errors_before = len(UNCAUGHT)
+    window_tx.tx_graph.grab()
+    check("graph paints a full history", len(UNCAUGHT) == errors_before)
+
+    controller_tx.shutdown()
+    window_tx.close()
+    pump(50)
+
     print("\n=== Uncaught exceptions during the run ===")
     check("no uncaught exceptions in any Qt slot", len(UNCAUGHT) == 0)
     for tb in UNCAUGHT:

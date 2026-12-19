@@ -168,7 +168,29 @@ def dll_validate_password(password: str) -> tuple[bool | None, str | None]:
         return None, str(e)
 
 
+# What SendCommandToSDR's negative return codes mean, from ECM
+# Management System's own command console (status_console.py), which
+# reports them in exactly these words. Anything >= 0 is "accepted".
+SEND_RESULT_MESSAGES = {
+    -1: "Command Failed: Hardware Disconnected or Write Error (-1)",
+    -2: "Command Failed: Parsing Error / Invalid Hex Token (-2)",
+    -3: "Command Rejected: Invalid Command String / Channel-Frequency Mismatch (-3)",
+}
+
+
+def describe_send_result(code: int | None) -> str:
+    if code is None:
+        return "Command Failed: Transit.dll unreachable"
+    if code >= 0:
+        return f"Command accepted ({code})"
+    return SEND_RESULT_MESSAGES.get(code, f"Command Failed: unknown error ({code})")
+
+
 def dll_send_command(data: bytes) -> tuple[int | None, str | None]:
+    """Sends `data` one CommandTokens-translated byte per
+    SendCommandToSDR call. Returns the first negative return code if any
+    byte was refused (the frame as a whole didn't go out cleanly), else
+    the last call's code."""
     dll = _get_dll()
     if dll is None:
         return None, _dll_load_error
@@ -177,6 +199,7 @@ def dll_send_command(data: bytes) -> tuple[int | None, str | None]:
     dll.CommandTokens.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_long]
     dll.CommandTokens.restype = ctypes.c_long
     result = None
+    first_error = None
     try:
         for byte in data:
             out = ctypes.create_string_buffer(256)
@@ -185,7 +208,9 @@ def dll_send_command(data: bytes) -> tuple[int | None, str | None]:
             if token == b"??":
                 token = bytes([byte]).hex().upper().encode()
             result = dll.SendCommandToSDR(token, len(token))
-        return result, None
+            if first_error is None and result is not None and result < 0:
+                first_error = result
+        return (first_error if first_error is not None else result), None
     except Exception as e:
         return None, str(e)
 

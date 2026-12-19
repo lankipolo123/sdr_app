@@ -22,6 +22,7 @@ class ChannelManager(QObject):
     command_timeout = Signal(str)
     raw_tx = Signal(int, bytes)
     raw_rx = Signal(int, bytes)
+    tx_result = Signal(int, bool, object)  # channel number (1-16), accepted, return code
 
     def __init__(self, config_service, logger=None):
         super().__init__()
@@ -47,6 +48,9 @@ class ChannelManager(QObject):
             controller.command_timeout.connect(self.command_timeout.emit)
             controller.raw_tx.connect(lambda data, ctrl=controller: self.raw_tx.emit(ctrl.wire_address, data))
             controller.raw_rx.connect(lambda data, ctrl=controller: self.raw_rx.emit(ctrl.wire_address, data))
+            controller.tx_result.connect(
+                lambda ok, code, ctrl=controller: self.tx_result.emit(ctrl.wire_address, ok, code)
+            )
             self.states[address] = state
             self.controllers[address] = controller
 

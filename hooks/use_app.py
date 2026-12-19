@@ -1,7 +1,9 @@
 import time
+from collections import deque
 
 from PySide6.QtCore import QObject, QTimer, Signal
 
+from services.middleware import describe_send_result
 from utils import ConfigService, setup_logger
 from utils.sensor_log import SensorLogWriter
 from .use_channels import ChannelManager
@@ -9,6 +11,9 @@ from .use_sensor import SensorController
 from .use_safety import SafetyController
 from .use_selection import SelectionManager
 from .waveform_auth import WaveformAuth
+
+# ECM's TX LINK graph keeps the last 40 transmissions.
+TX_HISTORY_LEN = 40
 
 UPTIME_TICK_MS = 1000
 # How many 1s ticks between persisting uptime to config.json while the app
@@ -24,6 +29,7 @@ class AppController(QObject):
     # security alerts and the like, already "[HH:MM:SS] "-stamped. The
     # main window shows these in its Logs panel next to the TX/RX lines.
     event_logged = Signal(str)
+    tx_recorded = Signal()
 
     def __init__(self, config: ConfigService | None = None, logger=None):
         # config/logger are injectable (rather than always constructed
@@ -34,6 +40,10 @@ class AppController(QObject):
         self.config = config or ConfigService()
         self.logger = logger or setup_logger(self.config.get("log_folder", "logs"))
         self.channels = ChannelManager(self.config, self.logger)
+        # (accepted, channel number, return code), oldest first.
+        self.tx_history: deque = deque(maxlen=TX_HISTORY_LEN)
+        self._last_tx_code: dict[int, object] = {}
+        self.channels.tx_result.connect(self._on_tx_result)
 
         # Amplifier temperature/humidity sensors - a real, separate raw
         # serial (Modbus RTU) connection, unrelated to the RS-422/
@@ -64,6 +74,19 @@ class AppController(QObject):
         line = f"[{time.strftime('%H:%M:%S')}] {text}"
         self.logger.info(text)
         self.event_logged.emit(line)
+
+    def _on_tx_result(self, channel: int, ok: bool, code):
+        self.tx_history.append((ok, channel, code))
+        self.tx_recorded.emit()
+        # Logged when a channel's result CHANGES, not on every send - a
+        # DLL that refuses every frame would otherwise add a second line
+        # for each TX line already in the log.
+        previous = self._last_tx_code.get(channel, "none")
+        self._last_tx_code[channel] = code if not ok else "ok"
+        if not ok and code != previous:
+            self.log_event(f"CH{channel:02d}: {describe_send_result(code)}")
+        elif ok and previous not in ("ok", "none"):
+            self.log_event(f"CH{channel:02d}: commands accepted again")
 
     def current_uptime_seconds(self) -> int:
         return int(self._uptime_base + (time.monotonic() - self._session_start))

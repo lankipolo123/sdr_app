@@ -1,5 +1,5 @@
 import sys
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QMessageBox
 from PySide6.QtGui import QIcon
 
 from hooks import AppController
@@ -7,6 +7,7 @@ from pages.main_page import MainWindow
 from styles import theme_colors
 from styles.theme_colors import app_palette, build_global_qss
 from utils.app_paths import resolve_app_icon_path
+from utils.single_instance import ALREADY_RUNNING_TEXT, ALREADY_RUNNING_TITLE, acquire_instance_lock
 
 
 def run():
@@ -16,6 +17,12 @@ def run():
     icon_path = resolve_app_icon_path()
     if icon_path is not None:
         qt_app.setWindowIcon(QIcon(icon_path))
+
+    # Only one copy at a time (ECM's QLockFile guard) - held until exit.
+    instance_lock = acquire_instance_lock()
+    if instance_lock is None:
+        QMessageBox.warning(None, ALREADY_RUNNING_TITLE, ALREADY_RUNNING_TEXT)
+        sys.exit(0)
 
     app_controller = AppController()
     # Restored before the first paint, not left at the module's dark
@@ -39,4 +46,6 @@ def run():
     if not window._try_launch_auto_power_on():
         window.start_launch_auto_power_on_retry()
 
-    sys.exit(qt_app.exec())
+    exit_code = qt_app.exec()
+    instance_lock.unlock()
+    sys.exit(exit_code)

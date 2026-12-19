@@ -61,6 +61,12 @@ HIDDEN_IMPORTS = [
     "PySide6.QtCore", "PySide6.QtGui", "PySide6.QtWidgets",
     "logging.handlers", "configparser", "contextlib", "copy", "ctypes",
     "collections", "dataclasses", "json", "struct", "enum", "typing",
+    # Imported by the encrypted modules too. csv/datetime/math/random
+    # already shipped fine in v1.0.8 (reached some other way) but are
+    # listed so that never depends on luck; hashlib is the waveform
+    # password (hooks/waveform_auth.py), winsound the alert sounds
+    # (utils/audio_alerts.py) - main.py --self-test checks the build.
+    "csv", "datetime", "hashlib", "math", "random", "tempfile", "winsound",
     # pyserial - used by hooks/use_sensor.py for the amplifier temperature/
     # humidity sensors' raw Modbus RTU connection, completely separate
     # from the RS-422/Transit.dll bus (services/middleware.py). Only

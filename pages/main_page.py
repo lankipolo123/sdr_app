@@ -12,12 +12,14 @@ from components import (
     TitleBar, ResizableContainer, ConnectionStatusCard, SensorCard, SensorHeatmap,
     BulkActionsBar, KillSwitchBanner, SpectrumPanel, SummaryPanel,
 )
+from components.company_name_label import CompanyNameLabel
 from components.tx_link_graph import TxLinkGraph
 from hooks.use_channels import MAX_CHANNELS
 from services.middleware import dll_decode_frame
 from styles import theme_colors
 from utils.time_format import format_uptime
 from utils.app_paths import branding_icon_path, resolve_app_icon_path
+from utils.system_report import company_name
 
 # Layout mirrors sdr_c's actual window (Connection/Sensors + heatmap +
 # Bulk Actions in one header band; a narrow sidebar - Activity Log there
@@ -44,6 +46,7 @@ HEATMAP_HEIGHT = HEADER_ROW_HEIGHT
 CHANNELS_PER_ROW = 4
 BRANDING_ICON_SIZE = 256
 BRAND_ICON_SIZE = 108
+COMPANY_NAME_MAX_LEN = 40
 
 
 class _BrandMarkIcon(QWidget):
@@ -259,12 +262,11 @@ class MainWindow(QMainWindow):
         self.brand_mark_icon.refresh(resolve_app_icon_path())
         layout.addWidget(self.brand_mark_icon, 0, alignment=Qt.AlignHCenter)
 
-        text_label = QLabel("HELIX DEFENSE")
-        text_label.setAlignment(Qt.AlignCenter)
-        text_label.setStyleSheet(
-            f"color: {theme_colors.TEXT_DARK}; font-size: 18px; font-weight: 900; letter-spacing: 3px;"
-        )
-        layout.addWidget(text_label, 0, alignment=Qt.AlignHCenter)
+        # ECM's editable company name: same wordmark, click to rename.
+        # Also heads the Save Report CSV (utils/system_report.py).
+        self.company_label = CompanyNameLabel(company_name(self.app.config), theme_colors.TEXT_DARK)
+        self.company_label.clicked.connect(self._on_company_name_clicked)
+        layout.addWidget(self.company_label, 0, alignment=Qt.AlignHCenter)
 
         return mark
 
@@ -491,6 +493,26 @@ class MainWindow(QMainWindow):
         bay_count = len(self.app.sensor.units)
         reading_count = sum(1 for u in self.app.sensor.units if u.has_reading)
         self.sensor_card.set_average_temperature(avg, bay_count, reading_count)
+
+    def _on_company_name_clicked(self):
+        # ECM's "Update Name" prompt. Left empty = back to the default.
+        from PySide6.QtWidgets import QInputDialog
+
+        dialog = QInputDialog(self)
+        dialog.setWindowTitle("Update Name")
+        dialog.setLabelText("Enter new Name:")
+        dialog.setTextValue(self.company_label.text())
+        dialog.resize(320, dialog.height())
+        if dialog.exec() != QInputDialog.Accepted:
+            return
+        name = dialog.textValue().strip()[:COMPANY_NAME_MAX_LEN]
+        self.app.config.set("company_name", name)
+        self.app.config.save()
+        shown = company_name(self.app.config)
+        if shown == self.company_label.text():
+            return
+        self.company_label.setText(shown)
+        self.app.log_event(f"Company name -> {shown}")
 
     def _refresh_sound_btn(self):
         on = self.app.audio.enabled

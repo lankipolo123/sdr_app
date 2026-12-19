@@ -22,6 +22,10 @@ class ChannelController(QObject):
 
     command_timeout = Signal(str)
     busy_changed = Signal(bool)
+    # One per frame handed to the DLL (or that couldn't be): whether
+    # SendCommandToSDR accepted it, and its return code (None = the DLL
+    # couldn't be called at all). Feeds ECM's TX LINK graph.
+    tx_result = Signal(bool, object)
     raw_tx = Signal(bytes)
     raw_rx = Signal(bytes)
 
@@ -249,6 +253,8 @@ class ChannelController(QObject):
         if conn is None:
             if self.logger:
                 self.logger.warning(f"TX ch{self.wire_address} ({label}): no port opened successfully.")
+            # Same as ECM's -1: hardware not reachable.
+            self.tx_result.emit(False, -1)
             self._pending_frame = frame
             self._pending_label = label
             self._pending_state_update = state_update
@@ -286,10 +292,13 @@ class ChannelController(QObject):
             )
 
         sent = self._temp_conn.send(frame)
+        code = self._temp_conn.last_return_code
         if not sent:
+            self.tx_result.emit(False, code if code is None or code < 0 else -1)
             self._close_temp_conn()
             self._send_next()
             return
+        self.tx_result.emit(code is not None and code >= 0, code)
 
         self._pending_frame = frame
         self._pending_label = label

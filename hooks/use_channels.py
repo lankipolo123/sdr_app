@@ -53,11 +53,16 @@ class ChannelManager(QObject):
     def _make_state(self, address: int, saved: dict | None) -> ChannelState:
         state = ChannelState(address)
         if saved:
-            # "mode" is intentionally never restored from persistence -
-            # every channel is Pseudo Random Noise only now, and honoring
-            # a stale value from an older channels.ini would silently
-            # bake a different mode into set_power()'s Signal Control
-            # frames again.
+            # The waveform is restored now that every card shows it again
+            # in its PRN Mode dropdown (ECM keeps it per channel in
+            # Config.ini the same way), so what set_power() puts in its
+            # Signal Control frames is always what the card displays.
+            # Launch auto-power-on and Reset to Default still force PRN
+            # Mode 1 (ChannelController.apply_defaults()), so a protected
+            # waveform is never re-sent on its own without someone
+            # choosing it.
+            if saved.get("mode") in c.MODE_NAMES:
+                state.data.mode = saved["mode"]
             if "last_level" in saved:
                 state.data.last_level = saved["last_level"]
             if "output_on" in saved:

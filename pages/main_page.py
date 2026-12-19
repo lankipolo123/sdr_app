@@ -14,7 +14,6 @@ from components import (
 )
 from hooks.use_channels import MAX_CHANNELS
 from services.middleware import dll_decode_frame
-from state.level_map import LEVEL_TO_HEX
 from styles import theme_colors
 from utils.time_format import format_uptime
 from utils.app_paths import branding_icon_path, resolve_app_icon_path
@@ -91,6 +90,7 @@ class MainWindow(QMainWindow):
         self.app.uptime_changed.connect(self._on_uptime_changed)
         self.app.channels.raw_tx.connect(self._on_raw_tx)
         self.app.channels.raw_rx.connect(self._on_raw_rx)
+        self.app.event_logged.connect(self._on_event_logged)
         self.app.sensor.changed.connect(self._on_sensor_changed)
 
         self._build_ui()
@@ -517,10 +517,16 @@ class MainWindow(QMainWindow):
         main_display = encoded_value if encoded_value is not None else "[middleware unavailable]"
         self.logs_panel.append_line(f"RX CH{address:02d}: {main_display}")
 
+    def _on_event_logged(self, line: str):
+        self.logs_panel.append_line(line)
+
     def _build_card(self, address: int):
         controller = self.app.channels.get_controller(address)
         state = self.app.channels.get_state(address)
-        card = ChannelCard(controller, state, self.app.safety, self.app.selection)
+        card = ChannelCard(
+            controller, state, self.app.safety, self.app.selection,
+            waveform_auth=self.app.waveform_auth, log_event=self.app.log_event,
+        )
         self._cards[address] = card
         self._reflow_grid()
 
@@ -568,13 +574,14 @@ class MainWindow(QMainWindow):
         # someone actually clicked is a real, deliberate request, exactly
         # like every other manual control here, and gets the same
         # optimistic-apply-after-timeout treatment they all get.
-        # Kill-switch-tripped channels skipped, power forced to High
-        # (LEVEL_TO_HEX[3]) - both match SummaryPanel's Reset to
-        # Default convention exactly, not just a bare Output ON at
-        # whatever level a channel happened to be left at.
+        # Kill-switch-tripped channels skipped, PRN Mode 1 at High
+        # (ChannelController.apply_defaults()) - both match
+        # SummaryPanel's Reset to Default convention exactly, not just a
+        # bare Output ON at whatever level/waveform a channel happened
+        # to be left at.
         self._run_bulk_channel_action(
             "Turning channels on before closing…",
-            lambda controller: controller.resume_output(LEVEL_TO_HEX[3]),
+            lambda controller: controller.apply_defaults(),
             skip_if_tripped=True,
         )
         self.close()
@@ -605,7 +612,7 @@ class MainWindow(QMainWindow):
 
         self._run_bulk_channel_action(
             "Activating channels…",
-            lambda controller: controller.resume_output(LEVEL_TO_HEX[3]),
+            lambda controller: controller.apply_defaults(),
             skip_if_tripped=True,
         )
         return True

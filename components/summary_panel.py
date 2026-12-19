@@ -351,21 +351,22 @@ class SummaryPanel(Card):
         self.status_label.setText(status)
 
     def _on_reset_to_default(self):
-        # sdr_c's version also force-sets every channel's mode to
-        # Pseudo Random Noise - a no-op here, since that's the only
-        # mode this app ever sends. Power level is forced to High
-        # (LEVEL_TO_HEX[3]) - direct request: "default" means every
-        # channel armed at full power, not whatever level a channel
-        # happened to be left at.
+        # Same as sdr_c's on_reset_to_default_clicked(): every channel
+        # forced back to Pseudo Random Noise (PRN Mode 1) as well as ON.
+        # Power level is forced to High - direct request: "default"
+        # means every channel armed at full power, not whatever level a
+        # channel happened to be left at. ChannelController.
+        # apply_defaults() does all three in one place.
         skipped = 0
         for address, controller in self.app.channels.controllers.items():
             if self.app.safety.allow_power_on(address):
-                controller.resume_output(LEVEL_TO_HEX[3])
+                controller.apply_defaults()
             else:
                 skipped += 1
-        status = "Reset to Default: every channel set to Pseudo Random Noise, ON, High"
+        status = "Reset to Default: every channel set to PRN Mode 1, ON, High"
         status += f" ({skipped} skipped - kill switch tripped)." if skipped else "."
         self.status_label.setText(status)
+        self.app.log_event(status)
 
     def _on_save_config_clicked(self):
         from .config_manager_dialog import ConfigManagerDialog

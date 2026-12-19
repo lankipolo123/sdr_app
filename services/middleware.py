@@ -141,6 +141,33 @@ def dll_disconnect() -> tuple[int | None, str | None, str | None]:
         return None, None, str(e)
 
 
+def dll_has_password_validation() -> bool:
+    """Only ECM Management System's newer Transit.dll exports
+    ValidateDllPassword - older builds don't, and the caller falls back
+    to its own check in that case (see hooks/waveform_auth.py)."""
+    dll = _get_dll()
+    return dll is not None and hasattr(dll, "ValidateDllPassword")
+
+
+def dll_validate_password(password: str) -> tuple[bool | None, str | None]:
+    """ValidateDllPassword(const char*) -> int: 1 for the right password,
+    0 otherwise (read from the DLL's own code). (None, reason) means the
+    check couldn't run at all, which is not the same as a wrong password."""
+    dll = _get_dll()
+    if dll is None:
+        return None, _dll_load_error
+    try:
+        fn = dll.ValidateDllPassword
+    except AttributeError:
+        return None, "this Transit.dll has no ValidateDllPassword export"
+    fn.argtypes = [ctypes.c_char_p]
+    fn.restype = ctypes.c_int
+    try:
+        return fn(password.encode("utf-8")) == 1, None
+    except Exception as e:
+        return None, str(e)
+
+
 def dll_send_command(data: bytes) -> tuple[int | None, str | None]:
     dll = _get_dll()
     if dll is None:

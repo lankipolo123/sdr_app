@@ -9,6 +9,7 @@ from services.protocol.packet_parser import ParsedFrame, describe_command
 from state.channel_bands import CHANNEL_FREQ_MHZ, CHANNEL_BANDWIDTH_MHZ
 from state.channel_state import ChannelState
 from state.level_map import LEVEL_TO_HEX, HEX_TO_LEVEL, LEVEL_LABELS_FULL
+from state.waveforms import DEFAULT_WAVEFORM, waveform_description
 from .use_connection import ConnectionController
 
 RESPONSE_TIMEOUT_MS = 300
@@ -52,6 +53,15 @@ class ChannelController(QObject):
         # first settles would otherwise both see output_on=False and
         # each enqueue a duplicate Output ON + Set Power pair.
         self._last_queued_output_on: bool | None = None
+        # Same idea for the Signal Control frame's mode and power bytes:
+        # what was last QUEUED, while anything is still in flight. A
+        # waveform pick followed by a slider move before the first frame
+        # settles would otherwise build the second frame from the old,
+        # still-applied mode and quietly undo the pick. Cleared once the
+        # queue drains (state is then authoritative again), on a device
+        # reject, and on cancel_pending().
+        self._queued_mode: int | None = None
+        self._queued_power_code: int | None = None
 
 
     @property
@@ -75,43 +85,67 @@ class ChannelController(QObject):
         self._last_queued_output_on = False
         self._enqueue(commands.output_off(self.wire_address), "Output OFF", {"output_on": False})
 
-    def set_power(self, power_code: int):
+    def _current_mode(self) -> int:
+        if self._queued_mode is not None:
+            return self._queued_mode
         d = self.state.data
+        return d.mode if d.mode is not None else c.BLIND_DEFAULT_MODE
+
+    def _current_power_code(self) -> int:
+        if self._queued_power_code is not None:
+            return self._queued_power_code
+        d = self.state.data
+        return d.power_code if d.power_code is not None else LEVEL_TO_HEX[d.last_level]
+
+    def effective_mode(self) -> int:
+        """The waveform this channel is on, or about to be on once what's
+        queued settles - what the card's waveform dropdown shows."""
+        return self._current_mode()
+
+    def _clear_queued_signal(self):
+        self._queued_mode = None
+        self._queued_power_code = None
+
+    def _send_signal(self, mode: int, power_code: int, label: str, state_update: dict):
         # Frequency/bandwidth are this channel's own real, fixed hardware
         # band (state/channel_bands.py) - always sent as-is, never a
         # shared guessed default, matching sdr_c's channel_set_level()
         # (always calls channel_freq_mhz(index)/channel_bandwidth_mhz(index),
         # no blind-default fallback exists on that side at all). Sending
         # a WRONG channel's frequency here would be a real RF correctness
-        # bug, not a display-only one - direct fix, this used to fall
-        # back to one shared BLIND_DEFAULT_FREQ_MHZ/BANDWIDTH_MHZ
-        # (2450MHz/100MHz) for every channel that hadn't yet received a
-        # confirmed status baseline, which in practice is every channel
-        # (there is no confirmed-response path today - see handle_frame()).
-        mode = d.mode if d.mode is not None else c.BLIND_DEFAULT_MODE
+        # bug, not a display-only one.
         freq = CHANNEL_FREQ_MHZ[self.address]
         bandwidth = CHANNEL_BANDWIDTH_MHZ[self.address]
-
-        level_name = LEVEL_LABELS_FULL.get(HEX_TO_LEVEL.get(power_code), "unknown level")
-
         frame = commands.set_signal(self.wire_address, mode, freq, bandwidth, power_code)
-        label = f"Power -> {level_name}"
-        self._enqueue(frame, label, {"power_code": power_code})
+        self._queued_mode = mode
+        self._queued_power_code = power_code
+        self._enqueue(frame, label, state_update)
+
+    def set_power(self, power_code: int):
+        level_name = LEVEL_LABELS_FULL.get(HEX_TO_LEVEL.get(power_code), "unknown level")
+        self._send_signal(self._current_mode(), power_code, f"Power -> {level_name}", {"power_code": power_code})
 
     def set_mode(self, mode: int):
-        d = self.state.data
-        freq = CHANNEL_FREQ_MHZ[self.address]
-        bandwidth = CHANNEL_BANDWIDTH_MHZ[self.address]
-        power_code = d.power_code if d.power_code is not None else LEVEL_TO_HEX[d.last_level]
-
-        frame = commands.set_signal(self.wire_address, mode, freq, bandwidth, power_code)
-        label = f"Mode -> {c.MODE_NAMES[mode]}"
-        self._enqueue(frame, label, {"mode": mode})
+        self._send_signal(mode, self._current_power_code(), f"Mode -> {waveform_description(mode)}", {"mode": mode})
 
     def resume_output(self, power_code: int):
         if self._last_queued_output_on is not True:
             self.turn_output_on()
         self.set_power(power_code)
+
+    def apply_defaults(self):
+        """Reset to Default for one channel: Output ON, then PRN Mode 1 at
+        HIGH in a single Signal Control frame - same as sdr_c's
+        on_reset_to_default_clicked(), which also forces the waveform
+        back to Pseudo Random Noise rather than keeping whatever the
+        channel was last set to."""
+        if self._last_queued_output_on is not True:
+            self.turn_output_on()
+        high = LEVEL_TO_HEX[3]
+        self._send_signal(
+            DEFAULT_WAVEFORM, high, f"Defaults -> {waveform_description(DEFAULT_WAVEFORM)}, High",
+            {"mode": DEFAULT_WAVEFORM, "power_code": high},
+        )
 
     def read_status(self):
         self._enqueue(commands.query_status(self.wire_address), "Status query")
@@ -130,6 +164,7 @@ class ChannelController(QObject):
 
     def _send_next(self):
         if not self._queue:
+            self._clear_queued_signal()
             if self.port_scheduler is not None:
                 self.port_scheduler.release(self)
             self._set_busy(False)
@@ -249,6 +284,7 @@ class ChannelController(QObject):
         self._cancel_pending_timeout()
         self._close_temp_conn()
         self._queue.clear()
+        self._clear_queued_signal()
         self._awaiting_port = False
         if self.port_scheduler is not None:
             self.port_scheduler.cancel(self)
@@ -318,6 +354,7 @@ class ChannelController(QObject):
                 if self.logger:
                     self.logger.warning(msg)
                 self.command_timeout.emit(msg)
+                self._clear_queued_signal()
                 self.state.update()
             self._send_next()
         else:

@@ -8,6 +8,7 @@ from .use_channels import ChannelManager
 from .use_sensor import SensorController
 from .use_safety import SafetyController
 from .use_selection import SelectionManager
+from .waveform_auth import WaveformAuth
 
 UPTIME_TICK_MS = 1000
 # How many 1s ticks between persisting uptime to config.json while the app
@@ -19,6 +20,10 @@ UPTIME_SAVE_EVERY_TICKS = 30
 class AppController(QObject):
 
     uptime_changed = Signal(int)  # total accumulated uptime, in seconds
+    # App-wide event log (ECM's status console): waveform changes,
+    # security alerts and the like, already "[HH:MM:SS] "-stamped. The
+    # main window shows these in its Logs panel next to the TX/RX lines.
+    event_logged = Signal(str)
 
     def __init__(self, config: ConfigService | None = None, logger=None):
         # config/logger are injectable (rather than always constructed
@@ -40,6 +45,7 @@ class AppController(QObject):
         self.sensor_log = SensorLogWriter(self.config)
         self.sensor.changed.connect(self._on_sensor_changed)
         self.selection = SelectionManager()
+        self.waveform_auth = WaveformAuth(self.config)
         # Starts with every channel selected, matching the Bulk Actions
         # combo's own new default ("Select All", not "Custom") - direct
         # request. BulkActionsBar's _sync_row_select_combo() picks this
@@ -53,6 +59,11 @@ class AppController(QObject):
         self._uptime_timer = QTimer(self)
         self._uptime_timer.timeout.connect(self._on_uptime_tick)
         self._uptime_timer.start(UPTIME_TICK_MS)
+
+    def log_event(self, text: str):
+        line = f"[{time.strftime('%H:%M:%S')}] {text}"
+        self.logger.info(text)
+        self.event_logged.emit(line)
 
     def current_uptime_seconds(self) -> int:
         return int(self._uptime_base + (time.monotonic() - self._session_start))

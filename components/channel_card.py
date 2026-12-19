@@ -1,15 +1,19 @@
 import contextlib
 
-from PySide6.QtWidgets import QHBoxLayout, QVBoxLayout, QLabel, QCheckBox, QSizePolicy
+from PySide6.QtWidgets import QComboBox, QHBoxLayout, QVBoxLayout, QLabel, QCheckBox, QSizePolicy
 from PySide6.QtCore import Qt, QTimer, Signal
 
 from .card import Card
 from .power_button import PowerButton
 from .level_slider import LevelSlider
+from .password_dialog import request_waveform_access
 from styles import theme_colors
 from styles.theme_colors import checkbox_style
 from state.level_map import LEVEL_TO_HEX, HEX_TO_LEVEL, LEVEL_LABELS, LEVEL_LABELS_FULL
 from state.channel_bands import CHANNEL_FREQ_MHZ, CHANNEL_BANDWIDTH_MHZ
+from state.waveforms import (
+    DEFAULT_WAVEFORM, PROTECTED_WAVEFORMS, WAVEFORM_CODES, WAVEFORM_LABELS, waveform_description,
+)
 from utils.time_format import format_uptime
 
 SLIDER_SEND_DEBOUNCE_MS = 250
@@ -30,6 +34,17 @@ class _ClickableLabel(QLabel):
         super().mousePressEvent(event)
 
 
+class _WaveformCombo(QComboBox):
+    """QComboBox that ignores the mouse wheel. The card grid scrolls, and a
+    stock combo would grab every wheel tick that passes over it - each
+    one changing the channel's waveform (and popping the password
+    prompt for the protected ones) while someone is only scrolling the
+    page. Ignoring the event hands it on to the scroll area instead."""
+
+    def wheelEvent(self, event):
+        event.ignore()
+
+
 @contextlib.contextmanager
 def _signal_lock(widget):
     widget.blockSignals(True)
@@ -45,18 +60,25 @@ class ChannelCard(Card):
     MAX_WIDTH = 300
     MAX_HEIGHT = 150
 
-    def __init__(self, controller, state, safety, selection, parent=None):
+    def __init__(self, controller, state, safety, selection, waveform_auth=None, log_event=None, parent=None):
         super().__init__(f"CH{state.display_number:02d}", icon="broadcast-tower.png")
         self.setMinimumWidth(self.MIN_WIDTH)
         self.setMaximumWidth(self.MAX_WIDTH)
         self.setMaximumHeight(self.MAX_HEIGHT)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.layout().setContentsMargins(6, 5, 6, 5)
+        # Header-to-body gap trimmed from Card's 6px to 3px: it pays for
+        # the waveform dropdown being a few px taller than the title it
+        # shares the header row with, so the card - and the 4x4 grid -
+        # stays exactly as tall as before the dropdown came back.
+        self.layout().setSpacing(3)
         self.body_layout.setSpacing(3)
         self.controller = controller
         self.state = state
         self.safety = safety
         self.selection = selection
+        self.waveform_auth = waveform_auth
+        self._log_event = log_event
         self.address = state.data.address
         self._pending_level = None
         self._send_debounce = QTimer(self)
@@ -81,6 +103,25 @@ class ChannelCard(Card):
         self.select_checkbox.setVisible(self.selection.custom_mode)
         self.header_layout.insertWidget(0, self.select_checkbox)
         self.selection.changed.connect(self._on_selection_changed)
+
+        # Per-channel waveform (Signal Control mode byte), back by direct
+        # request with ECM Management System's labels: PRN Mode 1-3 and
+        # CW. Sits at the right end of the header row, after Card's own
+        # stretch, so the card doesn't get any taller. Applies on pick
+        # (ECM's buttons do too - no separate Set button); PRN Mode 2/3
+        # and CW ask for the password first (see _on_waveform_activated).
+        self.waveform_combo = _WaveformCombo()
+        for mode in WAVEFORM_CODES:
+            self.waveform_combo.addItem(WAVEFORM_LABELS[mode], mode)
+            tip = waveform_description(mode)
+            if mode in PROTECTED_WAVEFORMS:
+                tip += " - password required"
+            self.waveform_combo.setItemData(self.waveform_combo.count() - 1, tip, Qt.ToolTipRole)
+        self.waveform_combo.setFixedHeight(18)
+        self.waveform_combo.setSizeAdjustPolicy(QComboBox.AdjustToContents)
+        self.waveform_combo.setCursor(Qt.PointingHandCursor)
+        self.waveform_combo.activated.connect(self._on_waveform_activated)
+        self.header_layout.addWidget(self.waveform_combo)
 
         self.status_dot = _ClickableLabel()
         self.status_dot.setFixedSize(8, 8)
@@ -162,6 +203,55 @@ class ChannelCard(Card):
 
         self.controller.busy_changed.connect(self._on_busy_changed)
 
+    def _style_waveform_combo(self, is_on: bool):
+        text_color = theme_colors.ACCENT_BLUE if is_on else theme_colors.TEXT_MUTED
+        self.waveform_combo.setStyleSheet(
+            f"QComboBox {{ color: {text_color}; font-size: 10px; font-weight: 600; "
+            f"padding: 0px 4px; border-radius: 5px; }}"
+            f"QComboBox::drop-down {{ width: 16px; }}"
+            f"QComboBox::down-arrow {{ width: 9px; height: 9px; margin-right: 3px; }}"
+            f"QComboBox QAbstractItemView {{ font-size: 11px; font-weight: 400; }}"
+        )
+
+    def _current_waveform(self) -> int:
+        # The controller's view, not just applied state: a pick that's
+        # still queued/in flight keeps showing instead of flicking back
+        # to the old waveform whenever another command settles first.
+        mode = self.controller.effective_mode()
+        return mode if mode in WAVEFORM_LABELS else DEFAULT_WAVEFORM
+
+    def _sync_waveform_combo(self):
+        index = WAVEFORM_CODES.index(self._current_waveform())
+        if self.waveform_combo.currentIndex() != index:
+            with _signal_lock(self.waveform_combo):
+                self.waveform_combo.setCurrentIndex(index)
+        self.waveform_combo.setToolTip(f"Waveform: {waveform_description(self._current_waveform())}")
+
+    def _log(self, text: str):
+        if self._log_event is not None:
+            self._log_event(text)
+
+    def _on_waveform_activated(self, index: int):
+        mode = WAVEFORM_CODES[index]
+        if mode == self._current_waveform():
+            return
+        name = self.controller.display_name
+        label = WAVEFORM_LABELS[mode]
+        if mode in PROTECTED_WAVEFORMS:
+            granted = self.waveform_auth is not None and request_waveform_access(
+                self, self.waveform_auth, label, name,
+                on_denied=lambda: self._log(f"SECURITY ALERT: Access Denied - wrong password for {name} {label}"),
+            )
+            if not granted:
+                # Back to what the channel is really running - nothing
+                # was sent.
+                self._sync_waveform_combo()
+                self._log(f"{name}: {label} not applied (no authorization)")
+                return
+        self.controller.set_mode(mode)
+        self._sync_waveform_combo()
+        self._log(f"{name}: waveform -> {waveform_description(mode)}")
+
     def _style_border(self, is_on: bool = False):
         if self.safety.is_tripped(self.address):
             border_color = theme_colors.STATUS_ERROR
@@ -182,6 +272,7 @@ class ChannelCard(Card):
             self.controller.turn_output_off()
         self.slider.setEnabled(checked)
         self._style_border(is_on=checked)
+        self._style_waveform_combo(is_on=checked)
         target_level = self.state.data.last_level if checked else 0
         with _signal_lock(self.slider):
             self.slider.setValue(target_level)
@@ -196,6 +287,7 @@ class ChannelCard(Card):
                 self.toggle.setChecked(should_be_checked)
             self.slider.setEnabled(should_be_checked)
             self._style_border(is_on=should_be_checked)
+            self._style_waveform_combo(is_on=should_be_checked)
         self._update_status(value)
         self._pending_level = value
         self._send_debounce.start(SLIDER_SEND_DEBOUNCE_MS)
@@ -213,6 +305,7 @@ class ChannelCard(Card):
                 self.toggle.setChecked(False)
             self.slider.setEnabled(False)
             self._style_border(is_on=False)
+            self._style_waveform_combo(is_on=False)
             self._update_status(0)
             return
         code = LEVEL_TO_HEX[level]
@@ -243,6 +336,8 @@ class ChannelCard(Card):
 
         self.slider.setEnabled(d.output_on)
         self._style_border(is_on=d.output_on)
+        self._style_waveform_combo(is_on=d.output_on)
+        self._sync_waveform_combo()
 
         if self.slider.value() != level:
             with _signal_lock(self.slider):

@@ -409,7 +409,49 @@ def main():
     window17.close()
     pump(50)
 
-    print("\n=== Mode UI removed - every channel is fixed to Pseudo Random Noise ===")
+    print("\n=== Waveform dropdown is back (ECM labels: PRN Mode 1-3, CW) ===")
+    from PySide6.QtCore import QPoint, QPointF, Qt
+    from PySide6.QtGui import QWheelEvent
+    import components.password_dialog as pd
+    from state.waveforms import WAVEFORM_LABELS
+
+    # Scripted stand-ins for the modal password prompts: each call pops
+    # the next scripted list of attempts, tries them in order through the
+    # dialog's own on_submit check (exactly what typing + Unlock does),
+    # and returns the first accepted one - or None (Cancel) once they run
+    # out. set_new just returns its scripted password.
+    prompt_log = []
+    ask_script = []
+    set_new_script = []
+
+    def fake_ask(parent, title, message, ok_text="Unlock", on_submit=None):
+        prompt_log.append(("ask", title))
+        attempts = ask_script.pop(0) if ask_script else []
+        for attempt in attempts:
+            ok, _error = on_submit(attempt) if on_submit else (True, None)
+            if ok:
+                return attempt
+        return None
+
+    def fake_set_new(parent, title, message, ok_text="Set Password"):
+        prompt_log.append(("set_new", title))
+        return set_new_script.pop(0) if set_new_script else None
+
+    pd.PasswordDialog.ask = staticmethod(fake_ask)
+    pd.PasswordDialog.set_new = staticmethod(fake_set_new)
+
+    def pick_waveform(card, mode):
+        # What a real click on a dropdown item does: the index moves,
+        # then activated(index) fires.
+        index = card.waveform_combo.findData(mode)
+        card.waveform_combo.setCurrentIndex(index)
+        card.waveform_combo.activated.emit(index)
+
+    def signal_frame(address, mode, level):
+        return commands.set_signal(
+            address + 1, mode, CHANNEL_FREQ_MHZ[address], CHANNEL_BANDWIDTH_MHZ[address], LEVEL_TO_HEX[level],
+        )
+
     mode_sdr = FakeSDR(present=True)
     install_fake_dll(mode_sdr)
 
@@ -417,48 +459,163 @@ def main():
     controller_mode = make_app_controller(mode_work_dir)
     window_mode = MainWindow(controller_mode)
     window_mode.show()
-    check("card has no mode_combo (dropdown fully removed)", not hasattr(window_mode._cards[0], "mode_combo"))
-    check("card has no mode_label either (redundant now the app itself is named for it)", not hasattr(window_mode._cards[0], "mode_label"))
+    events = []
+    controller_mode.event_logged.connect(events.append)
+    card_mode = window_mode._cards[0]
 
-    window_mode._cards[0].slider.setValue(1)
-    pump(SLIDER_SETTLE_MS + WORST_CASE_MS * 2 + 300)
-    expected_mode_frame = commands.set_signal(
-        1, c.MODE_WHITE_NOISE, CHANNEL_FREQ_MHZ[0], CHANNEL_BANDWIDTH_MHZ[0], LEVEL_TO_HEX[1],
-    )
+    check("card has a waveform dropdown again", hasattr(card_mode, "waveform_combo"))
     check(
-        "turning a channel on sends Pseudo Random Noise, never a guessed mode",
-        mode_sdr.sent_frames and mode_sdr.sent_frames[-1] == expected_mode_frame,
+        "dropdown lists ECM's four waveforms in mode-byte order",
+        [card_mode.waveform_combo.itemText(i) for i in range(card_mode.waveform_combo.count())]
+        == ["PRN Mode 1", "PRN Mode 2", "PRN Mode 3", "CW"],
     )
+    check("fresh channel shows PRN Mode 1", card_mode.waveform_combo.currentText() == "PRN Mode 1")
+
+    card_mode.slider.setValue(1)
+    pump(SLIDER_SETTLE_MS + WORST_CASE_MS * 2 + 300)
+    check(
+        "turning a channel on sends PRN Mode 1 (Pseudo Random Noise), never a guessed mode",
+        mode_sdr.sent_frames and mode_sdr.sent_frames[-1] == signal_frame(0, c.MODE_WHITE_NOISE, 1),
+    )
+
+    before_wheel = card_mode.waveform_combo.currentIndex()
+    wheel = QWheelEvent(
+        QPointF(5, 5), QPointF(card_mode.waveform_combo.mapToGlobal(QPoint(5, 5))), QPoint(0, 0), QPoint(0, -120),
+        Qt.NoButton, Qt.NoModifier, Qt.NoScrollPhase, False,
+    )
+    QApplication.sendEvent(card_mode.waveform_combo, wheel)
+    check(
+        "mouse wheel over the dropdown doesn't change the waveform (scrolling the grid is safe)",
+        card_mode.waveform_combo.currentIndex() == before_wheel and not prompt_log,
+    )
+
+    print("\n=== Protected waveform, older DLL: first use sets the local password ===")
+    frames_before = len(mode_sdr.sent_frames)
+    set_new_script.append("rack-pass")
+    pick_waveform(card_mode, c.MODE_LINEAR_SWEEP)
+    pump(WORST_CASE_MS + 300)
+    check("no DLL password export -> asked to SET a local password", prompt_log[-1:] == [("set_new", "Set Waveform Password")])
+    check("only the password's hash is stored", controller_mode.config.get("waveform_password_hash") not in (None, "", "rack-pass"))
+    check(
+        "PRN Mode 2 frame sent (mode byte 01, same freq/bw/power)",
+        len(mode_sdr.sent_frames) > frames_before and mode_sdr.sent_frames[-1] == signal_frame(0, c.MODE_LINEAR_SWEEP, 1),
+    )
+    check("dropdown shows PRN Mode 2", card_mode.waveform_combo.currentText() == "PRN Mode 2")
+    check("state now holds mode 1", controller_mode.channels.states[0].data.mode == c.MODE_LINEAR_SWEEP)
+    check("change logged to the Logs panel", any("CH01: waveform -> PRN Mode 2 (Linear Sweep)" in e for e in events))
+    check(
+        "event lines reach the Logs panel itself",
+        any("PRN Mode 2" in window_mode.logs_panel.list.item(i).text() for i in range(window_mode.logs_panel.list.count())),
+    )
+
+    print("\n=== Wrong password, then Cancel: nothing sent, dropdown reverts ===")
+    frames_before = len(mode_sdr.sent_frames)
+    ask_script.append(["nope", "also-wrong"])
+    pick_waveform(card_mode, c.MODE_SINGLE)
+    pump(WORST_CASE_MS + 300)
+    check("password asked (not set) now that one exists", prompt_log[-1] == ("ask", "Security Authorization Required"))
+    check("no frame sent for a denied waveform", len(mode_sdr.sent_frames) == frames_before)
+    check("dropdown reverted to PRN Mode 2", card_mode.waveform_combo.currentText() == "PRN Mode 2")
+    check("state untouched", controller_mode.channels.states[0].data.mode == c.MODE_LINEAR_SWEEP)
+    check(
+        "each wrong password logged as a SECURITY ALERT",
+        sum("SECURITY ALERT: Access Denied" in e for e in events) == 2,
+    )
+
+    print("\n=== Right password: CW goes out ===")
+    ask_script.append(["oops", "rack-pass"])
+    pick_waveform(card_mode, c.MODE_SINGLE)
+    pump(WORST_CASE_MS + 300)
+    check("CW frame sent (mode byte 03)", mode_sdr.sent_frames[-1] == signal_frame(0, c.MODE_SINGLE, 1))
+    check("dropdown shows CW", card_mode.waveform_combo.currentText() == "CW")
+
+    print("\n=== PRN Mode 1 never asks ===")
+    prompts_before = len(prompt_log)
+    pick_waveform(card_mode, c.MODE_WHITE_NOISE)
+    pump(WORST_CASE_MS + 300)
+    check("no password prompt for PRN Mode 1", len(prompt_log) == prompts_before)
+    check("PRN Mode 1 frame sent", mode_sdr.sent_frames[-1] == signal_frame(0, c.MODE_WHITE_NOISE, 1))
+
+    print("\n=== Waveform pick + immediate slider move: the pick isn't undone ===")
+    ask_script.append(["rack-pass"])
+    pick_waveform(card_mode, c.MODE_COMB_SPECTRUM)
+    card_mode.slider.setValue(3)
+    check("dropdown holds the queued pick while it's in flight", card_mode.waveform_combo.currentText() == "PRN Mode 3")
+    pump(SLIDER_SETTLE_MS + WORST_CASE_MS * 3 + 300)
+    check(
+        "the power frame queued behind it carries PRN Mode 3, not the old mode",
+        mode_sdr.sent_frames[-1] == signal_frame(0, c.MODE_COMB_SPECTRUM, 3),
+    )
+    check("state settled on PRN Mode 3 at High", controller_mode.channels.states[0].data.mode == c.MODE_COMB_SPECTRUM)
 
     controller_mode.shutdown()
     window_mode.close()
     pump(50)
 
-    # Simulate a channels.ini left over from before the Mode UI was
-    # removed - a real file a user could still have on disk, carrying a
-    # "mode" this app can no longer produce on its own. The fix under
-    # test: that stale value must never come back to life on relaunch.
-    stale_ini = configparser.ConfigParser()
-    stale_ini.read(os.path.join(mode_work_dir, "channels.ini"))
-    stale_ini.set("CH01", "mode", "Linear Sweep")
-    with open(os.path.join(mode_work_dir, "channels.ini"), "w") as f:
-        stale_ini.write(f)
+    print("\n=== Saved waveform comes back on relaunch and is what gets sent ===")
+    saved_ini = configparser.ConfigParser()
+    saved_ini.read(os.path.join(mode_work_dir, "channels.ini"))
+    check("channels.ini kept CH01's waveform", saved_ini.get("CH01", "mode", fallback=None) == c.MODE_NAMES[c.MODE_COMB_SPECTRUM])
 
-    print("\n=== Stale persisted mode is never restored (no mode-carryover) ===")
     controller_mode2 = make_app_controller(mode_work_dir)
     window_mode2 = MainWindow(controller_mode2)
     window_mode2.show()
     pump(100)
-
-    window_mode2._cards[0].slider.setValue(1)
+    card_mode2 = window_mode2._cards[0]
+    check("restored state mode", controller_mode2.channels.states[0].data.mode == c.MODE_COMB_SPECTRUM)
+    check("dropdown shows the restored PRN Mode 3", card_mode2.waveform_combo.currentText() == "PRN Mode 3")
+    card_mode2.slider.setValue(2)
     pump(SLIDER_SETTLE_MS + WORST_CASE_MS * 2 + 300)
     check(
-        "sending after restore still uses Pseudo Random Noise, not the stale Linear Sweep",
-        mode_sdr.sent_frames and mode_sdr.sent_frames[-1] == expected_mode_frame,
+        "next power change carries the restored waveform",
+        mode_sdr.sent_frames[-1] == signal_frame(0, c.MODE_COMB_SPECTRUM, 2),
+    )
+
+    print("\n=== Reset to Default forces PRN Mode 1 + High again ===")
+    window_mode2.summary_panel._on_reset_to_default()
+    # 16 channels x (Output ON + Signal Control), serialized through the
+    # one shared port scheduler - wait for every controller to go idle.
+    for _ in range(200):
+        pump(100)
+        if not any(ctrl._busy for ctrl in controller_mode2.channels.controllers.values()):
+            break
+    check("Reset to Default sent PRN Mode 1 at High", signal_frame(0, c.MODE_WHITE_NOISE, 3) in mode_sdr.sent_frames[-40:])
+    check("dropdown back on PRN Mode 1", card_mode2.waveform_combo.currentText() == "PRN Mode 1")
+    check(
+        "every channel's state is PRN Mode 1 at High",
+        all(st.data.mode == c.MODE_WHITE_NOISE and st.data.power_code == LEVEL_TO_HEX[3]
+            for st in controller_mode2.channels.states.values()),
     )
 
     controller_mode2.shutdown()
     window_mode2.close()
+    pump(50)
+
+    print("\n=== ECM's newer DLL: ValidateDllPassword is the authority ===")
+    dll_sdr = FakeSDR(present=True, dll_password="dll-secret")
+    install_fake_dll(dll_sdr)
+    dll_work_dir = tempfile.mkdtemp(prefix="sdr_dry_run_dllpw_")
+    controller_dll = make_app_controller(dll_work_dir)
+    window_dll = MainWindow(controller_dll)
+    window_dll.show()
+    card_dll = window_dll._cards[4]
+    prompts_before = len(prompt_log)
+    ask_script.append(["guess"])
+    pick_waveform(card_dll, c.MODE_LINEAR_SWEEP)
+    pump(WORST_CASE_MS + 300)
+    check("DLL path asks straight away (no local set-password step)", prompt_log[prompts_before:] == [("ask", "Security Authorization Required")])
+    check("the typed password went to ValidateDllPassword", dll_sdr.password_checks == ["guess"])
+    check("rejected by the DLL -> nothing sent, dropdown reverted", not dll_sdr.sent_frames and card_dll.waveform_combo.currentText() == "PRN Mode 1")
+    ask_script.append(["dll-secret"])
+    pick_waveform(card_dll, c.MODE_LINEAR_SWEEP)
+    pump(WORST_CASE_MS + 300)
+    check("accepted by the DLL -> CH05 PRN Mode 2 frame sent", dll_sdr.sent_frames and dll_sdr.sent_frames[-1] == commands.set_signal(
+        5, c.MODE_LINEAR_SWEEP, CHANNEL_FREQ_MHZ[4], CHANNEL_BANDWIDTH_MHZ[4], LEVEL_TO_HEX[1],
+    ))
+    check("no local hash written when the DLL is in charge", controller_dll.config.get("waveform_password_hash") is None)
+
+    controller_dll.shutdown()
+    window_dll.close()
     pump(50)
 
     print("\n=== Uncaught exceptions during the run ===")

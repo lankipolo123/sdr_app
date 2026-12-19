@@ -216,17 +216,30 @@ class BulkActionsBar(QFrame):
 
     def _on_bulk_level(self, level: int):
         from state.level_map import LEVEL_TO_HEX
+        from state.band_modes import BAND_FULL
         code = LEVEL_TO_HEX[level]
-        for address in self.app.selection.selected:
+        locked = []
+        for address in sorted(self.app.selection.selected):
             if code is not None and not self.app.safety.allow_power_on(address):
                 continue
             controller = self.app.channels.get_controller(address)
+            if code is not None and controller.effective_band() != BAND_FULL:
+                # UL/DL transmit at High only and lock the card's own
+                # level slider (ECM's power-ladder lock) - a bulk level
+                # leaves them alone too. Off still goes through below.
+                locked.append(controller.display_name)
+                continue
             if code is None:
                 controller.turn_output_off()
             elif controller.state.data.output_on:
                 controller.set_power(code)
             else:
                 controller.resume_output(code)
+        if locked:
+            self.app.log_event(
+                f"Bulk level {LEVEL_LABELS[level]}: skipped {', '.join(locked)} "
+                f"(UL/DL band - power fixed at High)"
+            )
 
     def _on_bulk_waveform(self):
         mode = self.waveform_combo.currentData()

@@ -63,6 +63,8 @@ class ChannelManager(QObject):
             # choosing it.
             if saved.get("mode") in c.MODE_NAMES:
                 state.data.mode = saved["mode"]
+            if "band" in saved:
+                state.data.band = saved["band"]
             if "last_level" in saved:
                 state.data.last_level = saved["last_level"]
             if "output_on" in saved:

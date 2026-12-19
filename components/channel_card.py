@@ -1,6 +1,6 @@
 import contextlib
 
-from PySide6.QtWidgets import QComboBox, QHBoxLayout, QVBoxLayout, QLabel, QCheckBox, QSizePolicy
+from PySide6.QtWidgets import QComboBox, QHBoxLayout, QVBoxLayout, QLabel, QCheckBox, QPushButton, QSizePolicy
 from PySide6.QtCore import Qt, QTimer, Signal
 
 from .card import Card
@@ -10,7 +10,9 @@ from .password_dialog import request_waveform_access
 from styles import theme_colors
 from styles.theme_colors import checkbox_style
 from state.level_map import LEVEL_TO_HEX, HEX_TO_LEVEL, LEVEL_LABELS, LEVEL_LABELS_FULL
-from state.channel_bands import CHANNEL_FREQ_MHZ, CHANNEL_BANDWIDTH_MHZ
+from state.band_modes import (
+    BAND_CODES, BAND_FULL, band_labels, band_long_name, band_range_text, has_split_bands,
+)
 from state.waveforms import (
     DEFAULT_WAVEFORM, PROTECTED_WAVEFORMS, WAVEFORM_CODES, WAVEFORM_LABELS, waveform_description,
 )
@@ -144,15 +146,13 @@ class ChannelCard(Card):
         status_row.addStretch()
         left_col.addLayout(status_row)
 
-        # Real, fixed operating frequency range for this unit - static
-        # per card (never changes), so set once here rather than
-        # refreshed per tick. Same channel_freq_mhz()/
-        # channel_bandwidth_mhz() source the Spectrum plot's own axis
-        # uses, so the two stay consistent. Direct port of main.c's own
-        # per-card frequency label.
-        freq = CHANNEL_FREQ_MHZ[self.address]
-        half_bw = CHANNEL_BANDWIDTH_MHZ[self.address] // 2
-        self.freq_label = QLabel(f"{freq - half_bw}-{freq + half_bw} MHz")
+        # Real operating frequency range for this unit - the channel's
+        # fixed full band (main.c's own per-card frequency label), or
+        # just its uplink/downlink half while one of ECM's UL/DL bands
+        # is active. Same state/band_modes.py source the Spectrum plot's
+        # axis uses, so the two stay consistent; refreshed whenever the
+        # band changes (_refresh_band_controls()).
+        self.freq_label = QLabel(band_range_text(self.address, self.controller.effective_band()))
         self.freq_label.setStyleSheet(f"color: {theme_colors.TEXT_MUTED}; font-size: 10px;")
         left_col.addWidget(self.freq_label)
 
@@ -185,7 +185,30 @@ class ChannelCard(Card):
         # rewrite's per-channel uptime.
         self.uptime_label = QLabel()
         self.uptime_label.setStyleSheet(f"color: {theme_colors.TEXT_MUTED}; font-size: 10px;")
-        self.body_layout.addWidget(self.uptime_label)
+        bottom_row = QHBoxLayout()
+        bottom_row.setSpacing(2)
+        bottom_row.addWidget(self.uptime_label)
+        bottom_row.addStretch()
+
+        # ECM's FL/UL/DL band buttons (FL/T1/T2 on CH7's TDD band) - only
+        # on the six channels that have split bands (state/band_modes.py).
+        self.band_buttons: dict[int, QPushButton] = {}
+        if has_split_bands(self.address):
+            labels = band_labels(self.address)
+            for band in BAND_CODES:
+                btn = QPushButton(labels[band])
+                btn.setCheckable(True)
+                btn.setFixedSize(24, 15)
+                btn.setCursor(Qt.PointingHandCursor)
+                tip = f"{band_long_name(self.address, band)} band: {band_range_text(self.address, band)}"
+                if band != BAND_FULL:
+                    tip += " - High power only, PRN Mode 1-3, channel ON"
+                btn.setToolTip(tip)
+                btn.clicked.connect(lambda _checked=False, b=band: self._on_band_clicked(b))
+                bottom_row.addWidget(btn)
+                self.band_buttons[band] = btn
+            self._style_band_buttons()
+        self.body_layout.addLayout(bottom_row)
         self._uptime_timer = QTimer(self)
         self._uptime_timer.timeout.connect(self._refresh_uptime)
         self._uptime_timer.start(UPTIME_TICK_MS)
@@ -248,9 +271,65 @@ class ChannelCard(Card):
                 self._sync_waveform_combo()
                 self._log(f"{name}: {label} not applied (no authorization)")
                 return
+        band_before = self.controller.effective_band()
         self.controller.set_mode(mode)
         self._sync_waveform_combo()
+        self._refresh_band_controls()
+        self._refresh_slider_enabled(self.toggle.isChecked())
         self._log(f"{name}: waveform -> {waveform_description(mode)}")
+        if self.controller.effective_band() != band_before:
+            self._log(f"{name}: band -> Full ({label} runs on the full band only)")
+
+    def _style_band_buttons(self):
+        for band, btn in self.band_buttons.items():
+            btn.setStyleSheet(
+                f"QPushButton {{ background: transparent; color: {theme_colors.TEXT_MUTED}; "
+                f"border: 1px solid {theme_colors.BORDER_SUBTLE}; border-radius: 4px; "
+                f"padding: 0px; font-size: 9px; font-weight: 700; }}"
+                f"QPushButton:checked {{ background: {theme_colors.ACCENT_BLUE}; color: white; "
+                f"border-color: {theme_colors.ACCENT_BLUE}; }}"
+                f"QPushButton:disabled {{ color: {theme_colors.BORDER_SUBTLE}; }}"
+                f"QPushButton:checked:disabled {{ background: {theme_colors.BORDER_SUBTLE}; color: {theme_colors.TEXT_MUTED}; }}"
+            )
+
+    def _refresh_slider_enabled(self, is_on: bool):
+        # ECM locks the power ladder while UL/DL is active (those bands
+        # only transmit at High); FL or OFF frees it again.
+        band = self.controller.effective_band()
+        self.slider.setEnabled(is_on and band == BAND_FULL)
+        self.slider.setToolTip(
+            f"Locked at High while on {band_long_name(self.address, band)} - pick FL to change the level"
+            if is_on and band != BAND_FULL else ""
+        )
+
+    def _refresh_band_controls(self):
+        band = self.controller.effective_band()
+        self.freq_label.setText(band_range_text(self.address, band))
+        if not self.band_buttons:
+            return
+        split_ok = self.toggle.isChecked() and self.controller.can_use_split_band()
+        for code, btn in self.band_buttons.items():
+            with _signal_lock(btn):
+                btn.setChecked(code == band)
+            btn.setEnabled(code == BAND_FULL or split_ok)
+
+    def _on_band_clicked(self, band: int):
+        if band == self.controller.effective_band():
+            self._refresh_band_controls()
+            return
+        name = self.controller.display_name
+        if not self.controller.set_band(band):
+            self._refresh_band_controls()
+            return
+        if band != BAND_FULL:
+            # Forced to High (see ChannelController.set_band()) - show it
+            # now rather than only once the frame settles.
+            with _signal_lock(self.slider):
+                self.slider.setValue(3)
+            self._update_status(3)
+        self._refresh_band_controls()
+        self._refresh_slider_enabled(self.toggle.isChecked())
+        self._log(f"{name}: band -> {band_long_name(self.address, band)} ({band_range_text(self.address, band)})")
 
     def _style_border(self, is_on: bool = False):
         if self.safety.is_tripped(self.address):
@@ -270,9 +349,10 @@ class ChannelCard(Card):
             self.controller.turn_output_on()
         else:
             self.controller.turn_output_off()
-        self.slider.setEnabled(checked)
+        self._refresh_slider_enabled(checked)
         self._style_border(is_on=checked)
         self._style_waveform_combo(is_on=checked)
+        self._refresh_band_controls()
         target_level = self.state.data.last_level if checked else 0
         with _signal_lock(self.slider):
             self.slider.setValue(target_level)
@@ -285,9 +365,10 @@ class ChannelCard(Card):
         if self.toggle.isChecked() != should_be_checked:
             with _signal_lock(self.toggle):
                 self.toggle.setChecked(should_be_checked)
-            self.slider.setEnabled(should_be_checked)
+            self._refresh_slider_enabled(should_be_checked)
             self._style_border(is_on=should_be_checked)
             self._style_waveform_combo(is_on=should_be_checked)
+            self._refresh_band_controls()
         self._update_status(value)
         self._pending_level = value
         self._send_debounce.start(SLIDER_SEND_DEBOUNCE_MS)
@@ -306,6 +387,7 @@ class ChannelCard(Card):
             self.slider.setEnabled(False)
             self._style_border(is_on=False)
             self._style_waveform_combo(is_on=False)
+            self._refresh_band_controls()
             self._update_status(0)
             return
         code = LEVEL_TO_HEX[level]
@@ -334,10 +416,11 @@ class ChannelCard(Card):
             with _signal_lock(self.toggle):
                 self.toggle.setChecked(d.output_on)
 
-        self.slider.setEnabled(d.output_on)
+        self._refresh_slider_enabled(d.output_on)
         self._style_border(is_on=d.output_on)
         self._style_waveform_combo(is_on=d.output_on)
         self._sync_waveform_combo()
+        self._refresh_band_controls()
 
         if self.slider.value() != level:
             with _signal_lock(self.slider):

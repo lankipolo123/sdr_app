@@ -3,6 +3,8 @@ from PySide6.QtCore import Qt
 
 from styles import theme_colors
 from state.level_map import LEVEL_LABELS
+from state.waveforms import PROTECTED_WAVEFORMS, WAVEFORM_CODES, WAVEFORM_LABELS, waveform_description
+from .password_dialog import request_waveform_access
 
 # Matches main_page.py's CHANNELS_PER_ROW - the grid is 4 cards wide,
 # so "1st Row" is addresses 0-3, "2nd Row" 4-7, etc. Direct port of
@@ -63,7 +65,7 @@ class BulkActionsBar(QFrame):
         columns.setSpacing(10)
 
         left_col = QVBoxLayout()
-        left_col.setSpacing(6)
+        left_col.setSpacing(4)
 
         on_off_row = QHBoxLayout()
         on_off_row.setSpacing(6)
@@ -94,6 +96,28 @@ class BulkActionsBar(QFrame):
         self.row_select_combo.setCurrentIndex(CUSTOM_INDEX)
         self.row_select_combo.currentIndexChanged.connect(self._on_row_select_changed)
         left_col.addWidget(self.row_select_combo)
+
+        # Waveform for every selected channel at once - ECM's batch
+        # modulation apply. One password prompt covers the whole batch
+        # when the waveform is protected (PRN Mode 2/3, CW).
+        waveform_row = QHBoxLayout()
+        waveform_row.setSpacing(6)
+        self.waveform_combo = QComboBox()
+        for mode in WAVEFORM_CODES:
+            self.waveform_combo.addItem(WAVEFORM_LABELS[mode], mode)
+            tip = waveform_description(mode)
+            if mode in PROTECTED_WAVEFORMS:
+                tip += " - password required"
+            self.waveform_combo.setItemData(self.waveform_combo.count() - 1, tip, Qt.ToolTipRole)
+        self.waveform_combo.setToolTip("Waveform to apply to every selected channel")
+        waveform_row.addWidget(self.waveform_combo, 1)
+        self.waveform_apply_btn = QPushButton("Apply")
+        self.waveform_apply_btn.setCursor(Qt.PointingHandCursor)
+        self.waveform_apply_btn.setStyleSheet(_btn_style())
+        self.waveform_apply_btn.setToolTip("Set the selected channels to this waveform")
+        self.waveform_apply_btn.clicked.connect(self._on_bulk_waveform)
+        waveform_row.addWidget(self.waveform_apply_btn)
+        left_col.addLayout(waveform_row)
 
         left_col.addStretch(1)
         columns.addLayout(left_col, 1)
@@ -203,3 +227,26 @@ class BulkActionsBar(QFrame):
                 controller.set_power(code)
             else:
                 controller.resume_output(code)
+
+    def _on_bulk_waveform(self):
+        mode = self.waveform_combo.currentData()
+        label = WAVEFORM_LABELS[mode]
+        targets = sorted(self.app.selection.selected)
+        if not targets:
+            self.app.log_event(f"Bulk waveform: no channels selected - {label} not applied")
+            return
+        names = ", ".join(self.app.channels.get_controller(a).display_name for a in targets)
+        if mode in PROTECTED_WAVEFORMS:
+            target_text = f"{len(targets)} selected channel{'s' if len(targets) != 1 else ''}"
+            granted = request_waveform_access(
+                self, self.app.waveform_auth, label, target_text,
+                on_denied=lambda: self.app.log_event(
+                    f"SECURITY ALERT: Access Denied - wrong password for bulk {label}"
+                ),
+            )
+            if not granted:
+                self.app.log_event(f"Bulk waveform: {label} not applied (no authorization)")
+                return
+        for address in targets:
+            self.app.channels.get_controller(address).set_mode(mode)
+        self.app.log_event(f"Bulk waveform -> {waveform_description(mode)}: {names}")

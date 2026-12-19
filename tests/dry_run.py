@@ -618,6 +618,117 @@ def main():
     window_dll.close()
     pump(50)
 
+    print("\n=== Bulk Actions: one waveform for every selected channel ===")
+    bulk_sdr = FakeSDR(present=True)
+    install_fake_dll(bulk_sdr)
+    bulk_work_dir = tempfile.mkdtemp(prefix="sdr_dry_run_bulkwf_")
+    controller_bulk = make_app_controller(bulk_work_dir)
+    controller_bulk.waveform_auth.set_local_password("rack-pass")
+    window_bulk = MainWindow(controller_bulk)
+    window_bulk.show()
+    bulk_events = []
+    controller_bulk.event_logged.connect(bulk_events.append)
+    bar = window_bulk.bulk_actions_bar
+
+    def wait_idle(ctrl, max_ms=20000):
+        for _ in range(max_ms // 100):
+            pump(100)
+            if not any(x._busy for x in ctrl.channels.controllers.values()):
+                return
+
+    check(
+        "Bulk Actions has the same four waveforms",
+        [bar.waveform_combo.itemText(i) for i in range(bar.waveform_combo.count())]
+        == ["PRN Mode 1", "PRN Mode 2", "PRN Mode 3", "CW"],
+    )
+    controller_bulk.selection.select_all([0, 1, 2, 3])
+    prompts_before = len(prompt_log)
+    ask_script.append(["wrong"])
+    bar.waveform_combo.setCurrentIndex(bar.waveform_combo.findData(c.MODE_SINGLE))
+    bar.waveform_apply_btn.click()
+    wait_idle(controller_bulk)
+    check("one prompt for the whole batch", len(prompt_log) - prompts_before == 1)
+    check("denied batch sends nothing", not bulk_sdr.sent_frames)
+    check("denied batch logged as a SECURITY ALERT", any("SECURITY ALERT" in e and "bulk CW" in e for e in bulk_events))
+
+    prompts_before = len(prompt_log)
+    ask_script.append(["rack-pass"])
+    bar.waveform_apply_btn.click()
+    wait_idle(controller_bulk)
+    check("still one prompt for the batch, not one per channel", len(prompt_log) - prompts_before == 1)
+    check(
+        "every selected channel got its own CW frame",
+        all(commands.set_signal(a + 1, c.MODE_SINGLE, CHANNEL_FREQ_MHZ[a], CHANNEL_BANDWIDTH_MHZ[a], LEVEL_TO_HEX[1])
+            in bulk_sdr.sent_frames for a in range(4)),
+    )
+    check("unselected channels untouched", controller_bulk.channels.states[4].data.mode is None)
+    check(
+        "selected cards' dropdowns now show CW",
+        all(window_bulk._cards[a].waveform_combo.currentText() == "CW" for a in range(4))
+        and window_bulk._cards[4].waveform_combo.currentText() == "PRN Mode 1",
+    )
+
+    prompts_before = len(prompt_log)
+    bar.waveform_combo.setCurrentIndex(bar.waveform_combo.findData(c.MODE_WHITE_NOISE))
+    bar.waveform_apply_btn.click()
+    wait_idle(controller_bulk)
+    check("bulk PRN Mode 1 needs no password", len(prompt_log) == prompts_before)
+    check("bulk PRN Mode 1 applied", all(controller_bulk.channels.states[a].data.mode == c.MODE_WHITE_NOISE for a in range(4)))
+
+    print("\n=== Load Config brings each channel's saved waveform back ===")
+    from utils.config_slots import save_config_slot
+    import components.config_manager_dialog as cmd
+    from PySide6.QtWidgets import QDialog
+
+    # CH01 PRN Mode 2 at Med, CH02 PRN Mode 1 at High, both ON, saved
+    # as a config; then everything is put back to PRN Mode 1 / off.
+    st = controller_bulk.channels.states
+    st[0].update(output_on=True, mode=c.MODE_LINEAR_SWEEP, power_code=LEVEL_TO_HEX[2])
+    st[0].data.last_level = 2
+    st[1].update(output_on=True, mode=c.MODE_WHITE_NOISE, power_code=LEVEL_TO_HEX[3])
+    st[1].data.last_level = 3
+    save_config_slot(controller_bulk.config, "Bay A", {0: st[0], 1: st[1]})
+    for a in (0, 1):
+        st[a].update(output_on=False, mode=c.MODE_WHITE_NOISE)
+
+    class _FakeConfigDialog:
+        def __init__(self, parent, app, mode="load"):
+            self.result_name = "Bay A"
+
+        def exec(self):
+            return QDialog.Accepted
+
+    real_dialog = cmd.ConfigManagerDialog
+    cmd.ConfigManagerDialog = _FakeConfigDialog
+
+    bulk_sdr.sent_frames.clear()
+    prompts_before = len(prompt_log)
+    ask_script.append([])  # Cancel the password prompt
+    window_bulk.summary_panel._on_load_config_clicked()
+    wait_idle(controller_bulk)
+    check("protected saved waveform asks once", len(prompt_log) - prompts_before == 1)
+    check("without the password CH01 keeps PRN Mode 1 but still comes ON at Med",
+          st[0].data.mode == c.MODE_WHITE_NOISE and st[0].data.output_on
+          and bulk_sdr.sent_frames.count(commands.set_signal(1, c.MODE_LINEAR_SWEEP, CHANNEL_FREQ_MHZ[0], CHANNEL_BANDWIDTH_MHZ[0], LEVEL_TO_HEX[2])) == 0)
+    check("status says which kept their waveform", "1 kept their current waveform" in window_bulk.summary_panel.status_label.text())
+
+    for a in (0, 1):
+        st[a].update(output_on=False)
+    bulk_sdr.sent_frames.clear()
+    ask_script.append(["rack-pass"])
+    window_bulk.summary_panel._on_load_config_clicked()
+    wait_idle(controller_bulk)
+    check("with the password CH01 is back on PRN Mode 2 at Med",
+          st[0].data.mode == c.MODE_LINEAR_SWEEP and st[0].data.power_code == LEVEL_TO_HEX[2]
+          and bulk_sdr.sent_frames[-1:] != [] and commands.set_signal(1, c.MODE_LINEAR_SWEEP, CHANNEL_FREQ_MHZ[0], CHANNEL_BANDWIDTH_MHZ[0], LEVEL_TO_HEX[2]) in bulk_sdr.sent_frames)
+    check("CH02 back on PRN Mode 1 at High", st[1].data.mode == c.MODE_WHITE_NOISE and st[1].data.power_code == LEVEL_TO_HEX[3])
+    check("CH01 card dropdown shows PRN Mode 2", window_bulk._cards[0].waveform_combo.currentText() == "PRN Mode 2")
+
+    cmd.ConfigManagerDialog = real_dialog
+    controller_bulk.shutdown()
+    window_bulk.close()
+    pump(50)
+
     print("\n=== Uncaught exceptions during the run ===")
     check("no uncaught exceptions in any Qt slot", len(UNCAUGHT) == 0)
     for tb in UNCAUGHT:

@@ -729,6 +729,55 @@ def main():
     window_bulk.close()
     pump(50)
 
+    print("\n=== Spectrum trace follows each channel's real waveform (sdr_c's shapes) ===")
+    import components.spectrum_panel as spm
+    real_jitter = spm._jitter
+    spm._jitter = lambda amplitude: 0
+    W, PEAK = 400, 100
+    fund_lo, fund_hi = W * 28 // 100, W * 46 // 100
+    fund_mid = (fund_lo + fund_hi) // 2
+    harm_lo, harm_hi = W * 66 // 100, W * 80 // 100
+    harm_mid = (harm_lo + harm_hi) // 2
+
+    def trace(mode):
+        return [spm._spectrum_height_pct(mode, px, W, PEAK) for px in range(W)]
+
+    prn, sweep, comb, cw = (trace(m) for m in (c.MODE_WHITE_NOISE, c.MODE_LINEAR_SWEEP, c.MODE_COMB_SPECTRUM, c.MODE_SINGLE))
+    check("PRN Mode 1: solid fundamental block", all(v == PEAK - 6 for v in prn[fund_lo:fund_hi + 1]))
+    check("PRN Mode 1: 28% second-harmonic block", all(v == 28 for v in prn[harm_lo:harm_hi + 1]))
+    check(
+        "PRN Mode 2: sawtooth teeth with gaps between them",
+        sweep[fund_lo] == PEAK and sweep[fund_lo + 2] == 1 and sweep[fund_lo + 6] == PEAK - 18,
+    )
+    check("PRN Mode 2: narrow harmonic spike only", sweep[harm_mid] == 16 and sweep[harm_lo] == 1)
+    band_lo = fund_lo - W * 4 // 100
+    check("PRN Mode 3: comb starts wider than the fundamental", comb[band_lo] == PEAK and prn[band_lo] == 1)
+    check("PRN Mode 3: 42% harmonic block", all(v == 42 for v in comb[harm_lo:harm_hi + 1]))
+    check(
+        "CW: one narrow carrier at full level, nothing else in the band",
+        cw[fund_mid] == PEAK and cw[fund_lo] == 1 and sum(v > 1 for v in cw[fund_lo:fund_hi + 1]) == 3,
+    )
+    check("four waveforms draw four different traces", len({tuple(prn), tuple(sweep), tuple(comb), tuple(cw)}) == 4)
+    spm._jitter = real_jitter
+
+    spec_work_dir = tempfile.mkdtemp(prefix="sdr_dry_run_spectrum_")
+    controller_spec = make_app_controller(spec_work_dir)
+    window_spec = MainWindow(controller_spec)
+    window_spec.show()
+    for a, m in enumerate((c.MODE_WHITE_NOISE, c.MODE_LINEAR_SWEEP, c.MODE_COMB_SPECTRUM, c.MODE_SINGLE)):
+        controller_spec.channels.states[a].update(output_on=True, mode=m, power_code=LEVEL_TO_HEX[3])
+    spectrum = window_spec.findChild(spm.SpectrumPanel)
+    errors_before = len(UNCAUGHT)
+    spectrum.plot.set_show_all()
+    spectrum.plot.grab()
+    for a in range(4):
+        spectrum.plot.set_unit(a)
+        spectrum.plot.grab()
+    check("all-16 grid and every single-channel view paint for every waveform", len(UNCAUGHT) == errors_before)
+    controller_spec.shutdown()
+    window_spec.close()
+    pump(50)
+
     print("\n=== Uncaught exceptions during the run ===")
     check("no uncaught exceptions in any Qt slot", len(UNCAUGHT) == 0)
     for tb in UNCAUGHT:

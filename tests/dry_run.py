@@ -1125,6 +1125,50 @@ def main():
     cs.time = _real_time
     pump(50)
 
+    print("\n=== Save Report: ECM's system report as a CSV ===")
+    import csv as _csv
+    from PySide6.QtWidgets import QFileDialog, QMessageBox
+    rep_sdr = FakeSDR(present=True, send_return_code=1)
+    install_fake_dll(rep_sdr)
+    rep_work_dir = tempfile.mkdtemp(prefix="sdr_dry_run_report_")
+    controller_rep = make_app_controller(rep_work_dir)
+    window_rep = MainWindow(controller_rep)
+    window_rep.show()
+    window_rep._cards[0].toggle.click()
+    wait_idle(controller_rep)
+    window_rep._cards[0].band_buttons[BAND_UL].click()
+    wait_idle(controller_rep)
+
+    report_path = os.path.join(rep_work_dir, "report.csv")
+    shown = []
+    real_save_name = QFileDialog.getSaveFileName
+    real_info, real_crit = QMessageBox.information, QMessageBox.critical
+    QFileDialog.getSaveFileName = staticmethod(lambda *a, **k: (report_path, ""))
+    QMessageBox.information = staticmethod(lambda *a, **k: shown.append(("info", a[1])))
+    QMessageBox.critical = staticmethod(lambda *a, **k: shown.append(("error", a[1])))
+    check("Logs panel has a Save Report button", window_rep.save_report_btn.text() == "Save Report")
+    window_rep.save_report_btn.click()
+    with open(report_path, encoding="utf-8-sig", newline="") as f:
+        rows = list(_csv.reader(f))
+    check("report header carries the company name", rows[0] == ["HELIX DEFENSE - System Report"])
+    header_index = rows.index(["Channel", "Output", "Waveform", "Band", "Frequency", "Level", "Kill switch",
+                               "Total uptime", "Last session", "Last session ended"])
+    ch_rows = rows[header_index + 1: header_index + 17]
+    check("one row per channel", [r[0] for r in ch_rows] == [f"CH {i:02d}" for i in range(1, 17)])
+    check("CH01 row is its real state",
+          ch_rows[0][1:6] == ["ON", "PRN Mode 1 (Pseudo Random Noise)", "Uplink", "700-750 MHz", "High"])
+    check("an OFF channel reads OFF", ch_rows[1][1] == "OFF" and ch_rows[1][5] == "Off")
+    check("Logs panel lines included", ["Log"] in rows and any("band -> Uplink" in r[0] for r in rows if r))
+    check("success shown", shown and shown[-1][0] == "info")
+    QFileDialog.getSaveFileName = staticmethod(lambda *a, **k: (os.path.join(rep_work_dir, "no_such_dir", "r.csv"), ""))
+    window_rep.save_report_btn.click()
+    check("a failed write is reported, not raised", shown[-1][0] == "error")
+    QFileDialog.getSaveFileName = real_save_name
+    QMessageBox.information, QMessageBox.critical = real_info, real_crit
+    controller_rep.shutdown()
+    window_rep.close()
+    pump(50)
+
     print("\n=== Uncaught exceptions during the run ===")
     check("no uncaught exceptions in any Qt slot", len(UNCAUGHT) == 0)
     for tb in UNCAUGHT:

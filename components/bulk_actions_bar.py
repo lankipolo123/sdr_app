@@ -209,10 +209,12 @@ class BulkActionsBar(QFrame):
         for address in self.app.selection.selected:
             if self.app.safety.allow_power_on(address):
                 self.app.channels.get_controller(address).turn_output_on()
+        self.app.audio.play("normal")
 
     def _on_bulk_off(self):
         for address in self.app.selection.selected:
             self.app.channels.get_controller(address).turn_output_off()
+        self.app.audio.play("normal")
 
     def _on_bulk_level(self, level: int):
         from state.level_map import LEVEL_TO_HEX
@@ -235,6 +237,7 @@ class BulkActionsBar(QFrame):
                 controller.set_power(code)
             else:
                 controller.resume_output(code)
+        self.app.audio.play("high" if level == 3 else "normal")
         if locked:
             self.app.log_event(
                 f"Bulk level {LEVEL_LABELS[level]}: skipped {', '.join(locked)} "
@@ -259,7 +262,9 @@ class BulkActionsBar(QFrame):
             )
             if not granted:
                 self.app.log_event(f"Bulk waveform: {label} not applied (no authorization)")
+                self.app.audio.play("error")
                 return
         for address in targets:
             self.app.channels.get_controller(address).set_mode(mode)
         self.app.log_event(f"Bulk waveform -> {waveform_description(mode)}: {names}")
+        self.app.audio.play("normal")

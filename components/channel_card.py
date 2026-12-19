@@ -62,7 +62,8 @@ class ChannelCard(Card):
     MAX_WIDTH = 300
     MAX_HEIGHT = 150
 
-    def __init__(self, controller, state, safety, selection, waveform_auth=None, log_event=None, parent=None):
+    def __init__(self, controller, state, safety, selection, waveform_auth=None, log_event=None,
+                 play_sound=None, parent=None):
         super().__init__(f"CH{state.display_number:02d}", icon="broadcast-tower.png")
         self.setMinimumWidth(self.MIN_WIDTH)
         self.setMaximumWidth(self.MAX_WIDTH)
@@ -81,6 +82,7 @@ class ChannelCard(Card):
         self.selection = selection
         self.waveform_auth = waveform_auth
         self._log_event = log_event
+        self._play_sound = play_sound
         self.address = state.data.address
         self._pending_level = None
         self._send_debounce = QTimer(self)
@@ -254,6 +256,13 @@ class ChannelCard(Card):
         if self._log_event is not None:
             self._log_event(text)
 
+    def _sound(self, kind: str):
+        # ECM's per-action alert tones: "high" for anything that lands
+        # on High power, "normal" for other changes, "error" when a
+        # request is refused.
+        if self._play_sound is not None:
+            self._play_sound(kind)
+
     def _on_waveform_activated(self, index: int):
         mode = WAVEFORM_CODES[index]
         if mode == self._current_waveform():
@@ -270,6 +279,7 @@ class ChannelCard(Card):
                 # was sent.
                 self._sync_waveform_combo()
                 self._log(f"{name}: {label} not applied (no authorization)")
+                self._sound("error")
                 return
         band_before = self.controller.effective_band()
         self.controller.set_mode(mode)
@@ -277,6 +287,7 @@ class ChannelCard(Card):
         self._refresh_band_controls()
         self._refresh_slider_enabled(self.toggle.isChecked())
         self._log(f"{name}: waveform -> {waveform_description(mode)}")
+        self._sound("normal")
         if self.controller.effective_band() != band_before:
             self._log(f"{name}: band -> Full ({label} runs on the full band only)")
 
@@ -330,6 +341,7 @@ class ChannelCard(Card):
         self._refresh_band_controls()
         self._refresh_slider_enabled(self.toggle.isChecked())
         self._log(f"{name}: band -> {band_long_name(self.address, band)} ({band_range_text(self.address, band)})")
+        self._sound("high" if band != BAND_FULL else "normal")
 
     def _style_border(self, is_on: bool = False):
         if self.safety.is_tripped(self.address):
@@ -344,11 +356,13 @@ class ChannelCard(Card):
         if checked and not self.safety.allow_power_on(self.address):
             with _signal_lock(self.toggle):
                 self.toggle.setChecked(False)
+            self._sound("error")
             return
         if checked:
             self.controller.turn_output_on()
         else:
             self.controller.turn_output_off()
+        self._sound("normal")
         self._refresh_slider_enabled(checked)
         self._style_border(is_on=checked)
         self._style_waveform_combo(is_on=checked)
@@ -397,6 +411,7 @@ class ChannelCard(Card):
             self.controller.set_power(code)
         else:
             self.controller.resume_output(code)
+        self._sound("high" if level == 3 else "normal")
 
 
     def _on_busy_changed(self, busy: bool):

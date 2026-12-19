@@ -13,6 +13,7 @@ from styles.thermal_color import vivid_thermal_color
 from state.level_map import LEVEL_TO_HEX
 from state.waveforms import PROTECTED_WAVEFORMS, WAVEFORM_LABELS
 from state.band_modes import BAND_FULL
+from state.temp_status import TIER_COLORS
 from .password_dialog import request_waveform_access
 
 READOUT_H = 72
@@ -290,6 +291,12 @@ class SummaryPanel(Card):
         avg_col.addWidget(_section_label("AVG TEMP"))
         self.avg_readout = _GradientReadout(point_size=28)
         avg_col.addWidget(self.avg_readout)
+        # ECM's temperature status tier for that average (state/
+        # temp_status.py) - OPTIMAL / NORMAL / LOW ALERT / WARNING /
+        # CRITICAL, in ECM's own colors.
+        self.temp_status_label = QLabel()
+        self.temp_status_label.setAlignment(Qt.AlignCenter)
+        avg_col.addWidget(self.temp_status_label)
         avg_col.addStretch(1)
         row.addLayout(avg_col, 1)
 
@@ -318,10 +325,23 @@ class SummaryPanel(Card):
         self.body_layout.addLayout(row)
 
         self.app.sensor.changed.connect(self.refresh_temps)
+        self.app.temp_status_changed.connect(self._refresh_temp_status)
         self.refresh_temps()
+        self._refresh_temp_status(self.app.temp_status)
 
     def _on_mode_toggle_clicked(self):
         self.theme_toggle_requested.emit()
+
+    def _refresh_temp_status(self, status: str):
+        color = TIER_COLORS.get(status, theme_colors.TEXT_MUTED)
+        self.temp_status_label.setText(status)
+        self.temp_status_label.setStyleSheet(
+            f"color: {color}; font-size: 12px; font-weight: 800; letter-spacing: 1px;"
+        )
+        self.temp_status_label.setToolTip(
+            "ECM temperature tiers (average): OPTIMAL < 28 C, NORMAL 28+, LOW ALERT 32+, "
+            "WARNING 35+, CRITICAL 40+ (kill switch)"
+        )
 
     def refresh_temps(self):
         avg = self.app.sensor.average_temperature()
@@ -370,6 +390,7 @@ class SummaryPanel(Card):
         status += f" ({skipped} skipped - kill switch tripped)." if skipped else "."
         self.status_label.setText(status)
         self.app.log_event(status)
+        self.app.audio.play("high")
 
     def _on_save_config_clicked(self):
         from .config_manager_dialog import ConfigManagerDialog

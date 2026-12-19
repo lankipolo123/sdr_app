@@ -9,6 +9,7 @@ from styles import theme_colors
 from state.level_map import HEX_TO_LEVEL
 from state.channel_bands import CHANNEL_FREQ_MHZ, CHANNEL_BANDWIDTH_MHZ
 from services.protocol import constants as c
+from state.waveforms import DEFAULT_WAVEFORM, waveform_description
 from hooks.use_channels import MAX_CHANNELS
 
 AXIS_H = 14
@@ -33,21 +34,52 @@ def _jitter(amplitude: int) -> int:
     return random.randint(-amplitude, amplitude)
 
 
-def _white_noise_height_pct(px: int, w: int, peak_pct: int) -> int:
-    """Trace shape for Pseudo Random Noise - the only mode this app ever
-    sends now: a noisy fundamental block a bit under peak, plus a
-    smaller second-harmonic bump, both scaled by the channel's level.
-    Direct port of spectrum_height_pct()'s PROTO_MODE_WHITE_NOISE case -
-    the other mode shapes (Comb, Linear Sweep, CW) aren't ported since
-    this app can't produce them anymore (see channel_card.py's history)."""
+def _spectrum_height_pct(mode: int, px: int, w: int, peak_pct: int) -> int:
+    """Height (0-100) of a channel's trace at pixel column px of w - the
+    per-waveform shape, scaled by the channel's level (peak_pct). Direct
+    port of sdr_c's spectrum_height_pct() (main.c), whose shapes were
+    matched to a real capture: PRN Mode 1 a noisy fundamental block,
+    PRN Mode 2 (Linear Sweep) a sawtooth of teeth, PRN Mode 3
+    (Multi-tone) a wider comb, CW a single narrow carrier - each with
+    its own second-harmonic bump."""
     fund_lo, fund_hi = w * 28 // 100, w * 46 // 100
     harm_lo, harm_hi = w * 66 // 100, w * 80 // 100
-    val = 1 + _jitter(2)
-    if fund_lo <= px <= fund_hi:
-        val = peak_pct - 6 + _jitter(9)
-    elif harm_lo <= px <= harm_hi:
-        val = peak_pct * 28 // 100 + _jitter(6)
+    harm_mid = (harm_lo + harm_hi) // 2
+    val = 1 + _jitter(2)  # near-floor noise everywhere
+
+    if mode == c.MODE_WHITE_NOISE:
+        if fund_lo <= px <= fund_hi:
+            val = peak_pct - 6 + _jitter(9)
+        elif harm_lo <= px <= harm_hi:
+            val = peak_pct * 28 // 100 + _jitter(6)
+    elif mode == c.MODE_LINEAR_SWEEP:
+        tooth_w = 6
+        if fund_lo <= px <= fund_hi and (px - fund_lo) % tooth_w <= 1:
+            tooth_idx = (px - fund_lo) // tooth_w
+            val = max(20, peak_pct - (tooth_idx % 3) * 18) + _jitter(6)
+        elif harm_mid - 1 <= px <= harm_mid + 1:
+            val = peak_pct * 16 // 100 + _jitter(4)
+    elif mode == c.MODE_COMB_SPECTRUM:
+        band_lo = fund_lo - w * 4 // 100
+        band_hi = fund_hi + w * 4 // 100
+        tooth_w = 4
+        if band_lo <= px <= band_hi and (px - band_lo) % tooth_w <= 1:
+            tooth_idx = (px - band_lo) // tooth_w
+            val = max(15, peak_pct - (tooth_idx % 4) * 14) + _jitter(6)
+        elif harm_lo <= px <= harm_hi:
+            val = peak_pct * 42 // 100 + _jitter(8)
+    else:  # Continuous Wave (and anything unrecognized), same as sdr_c's default
+        fund_mid = (fund_lo + fund_hi) // 2
+        if fund_mid - 1 <= px <= fund_mid + 1:
+            val = peak_pct + _jitter(3)
+        elif harm_mid - 1 <= px <= harm_mid + 1:
+            val = peak_pct * 20 // 100 + _jitter(4)
     return max(0, min(100, val))
+
+
+def _trace_mode(state) -> int:
+    mode = state.data.mode
+    return mode if mode is not None else DEFAULT_WAVEFORM
 
 
 class SpectrumPlot(QWidget):
@@ -120,7 +152,7 @@ class SpectrumPlot(QWidget):
     def _draw_single(self, painter: QPainter, rect: QRect, grid_rect: QRect):
         state = self.channels.get_state(self.unit_index)
         d = state.data
-        mode_name = c.MODE_NAMES[c.MODE_WHITE_NOISE]
+        mode_name = waveform_description(_trace_mode(state))
         caption = mode_name if d.output_on else f"{mode_name} - STANDBY"
         self._draw_channel_spectrum(painter, grid_rect, state, caption=caption)
 
@@ -165,6 +197,7 @@ class SpectrumPlot(QWidget):
         peak_pct = _LEVEL_PEAK_PCT.get(level, 0)
         painter.setPen(QPen(QColor(_level_trace_color(level)), 1))
 
+        mode = _trace_mode(state)
         n = min(w, 360)
         prev_x, prev_y = rect.left(), floor_y
         for px in range(n + 1):
@@ -173,7 +206,7 @@ class SpectrumPlot(QWidget):
             if px == n:
                 y = floor_y
             else:
-                pct = _white_noise_height_pct(sample_px, w, peak_pct)
+                pct = _spectrum_height_pct(mode, sample_px, w, peak_pct)
                 y = floor_y - h * pct // 100
             painter.drawLine(prev_x, prev_y, x, y)
             prev_x, prev_y = x, y
